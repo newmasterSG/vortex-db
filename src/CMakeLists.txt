@@ -7,6 +7,7 @@ add_library(vortex_core
     storage/vector_serializer.cpp
     core/index/hnsw_node.cpp
     core/index/hnsw_index.cpp
+    storage/file_sync.cpp
 )
 
 add_library(vortex::core ALIAS vortex_core)
