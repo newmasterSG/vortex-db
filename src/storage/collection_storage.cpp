@@ -1,6 +1,7 @@
 #include <vortex/storage/collection_storage.hpp>
 #include <vortex/storage/binary_io.hpp>
 #include <vortex/storage/vector_serializer.hpp>
+#include <vortex/storage/file_sync.hpp>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <utility>
+#include <filesystem>
 
 namespace vortex::storage {
 using core::Collection;
@@ -98,33 +100,37 @@ void CollectionStorage::Save(
             throw std::runtime_error("Failed to inspect file");
         }
     }
-
+    const std::string tmpPath = path + ".tmp";
     std::ofstream file(path, std::ios::binary);
+    {
+        EnsureStreamIsGood(file);
 
-    EnsureStreamIsGood(file);
+        const char magic[4] = {'V', 'R', 'T', 'X'};
+        io::writeArray(file, magic, 4);
+        io::writePod(file, kFormatVersion);
+        WriteSchema(file, collection.GetSchema());
+        io::writePod(file, static_cast<std::uint64_t>(collection.SlotCount()));  // live vectors only
 
-    const char magic[4] = {'V', 'R', 'T', 'X'};
-    io::writeArray(file, magic, 4);
-    io::writePod(file, kFormatVersion);
-    WriteSchema(file, collection.GetSchema());
-    io::writePod(file, static_cast<std::uint64_t>(collection.SlotCount()));  // live vectors only
+        const auto& vectors = collection.GetVectors();
+        for (std::size_t slot = 0; slot < vectors.size(); ++slot) {
+            io::writePod(file, static_cast<std::uint8_t>(collection.IsDeleted(slot)));   // 1 = deleted
+            VectorSerializer::write(file, vectors[slot]);
+        }
 
-    const auto& vectors = collection.GetVectors();
-    for (std::size_t slot = 0; slot < vectors.size(); ++slot) {
-        io::writePod(file, static_cast<std::uint8_t>(collection.IsDeleted(slot)));   // 1 = deleted
-        VectorSerializer::write(file, vectors[slot]);
+        std::ostringstream payload(std::ios::binary);
+        collection.GetIndex().Save(payload);
+        const std::string bytes = payload.str();
+
+        io::writePod(file, static_cast<std::uint8_t>(collection.GetSchema().indexType));
+        io::writePod(file, static_cast<std::uint64_t>(bytes.size()));   // must match the uint64 Load reads
+        io::writeArray(file, bytes.data(), bytes.size());
+        file.close();
+
+        EnsureStreamIsGood(file);
     }
-
-    std::ostringstream payload(std::ios::binary);
-    collection.GetIndex().Save(payload);
-    const std::string bytes = payload.str();
-
-    io::writePod(file, static_cast<std::uint8_t>(collection.GetSchema().indexType));
-    io::writePod(file, static_cast<std::uint64_t>(bytes.size()));   // must match the uint64 Load reads
-    io::writeArray(file, bytes.data(), bytes.size());
-    file.close();
-
-    EnsureStreamIsGood(file);
+    
+    SyncFile(tmpPath);
+    std::filesystem::rename(tmpPath, path);
 }
 
 Collection CollectionStorage::Load(
