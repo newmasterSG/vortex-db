@@ -1,0 +1,192 @@
+#include <vortex/storage/collection_storage.hpp>
+#include <vortex/storage/binary_io.hpp>
+#include <vortex/storage/vector_serializer.hpp>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
+#include <sys/stat.h>
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <utility>
+
+namespace vortex::storage {
+using core::Collection;
+using core::CollectionSchema;
+using core::Vector;
+using index::IndexType;
+using index::MetricType;
+
+// File layout, version 3:
+//   [char[4] "VRTX"][uint32 version = 3]
+//   schema: [string name][uint32 dimension][uint8 metric][uint8 index type]
+//           [uint64 hnsw.M][uint64 hnsw.efConstruction][uint64 hnsw.efSearch]
+//   [uint64 vector count]
+//   vectors, see VectorSerializer
+// Deleted (tombstoned) vectors are not written, so saving also compacts.
+// Older versions are rejected: there is no saved data worth migrating yet.
+namespace {
+    constexpr std::uint32_t kFormatVersion  = 3;
+    constexpr std::uint32_t kMaxNameBytes   = 1024;
+    constexpr std::uint64_t kMaxVectorCount = 10'000'000;
+
+    void WriteSchema(std::ostream& out, const CollectionSchema& schema)
+    {
+        io::writeString(out, schema.name, kMaxNameBytes);
+        io::writePod(out, schema.dimension);
+        io::writePod(out, static_cast<std::uint8_t>(schema.metric));
+        io::writePod(out, static_cast<std::uint8_t>(schema.indexType));
+        io::writePod(out, static_cast<std::uint64_t>(schema.hnsw.M));
+        io::writePod(out, static_cast<std::uint64_t>(schema.hnsw.efConstruction));
+        io::writePod(out, static_cast<std::uint64_t>(schema.hnsw.efSearch));
+    }
+
+    CollectionSchema ReadSchema(std::istream& in)
+    {
+        CollectionSchema schema;
+        schema.name      = io::readString(in, kMaxNameBytes);
+        schema.dimension = io::readPod<std::uint32_t>(in);
+
+        if (schema.dimension == 0 || schema.dimension > Collection::kMaxDimension)
+            throw std::runtime_error("CollectionStorage: invalid dimension");
+
+        const auto metric = io::readPod<std::uint8_t>(in);
+        switch (static_cast<MetricType>(metric)) {
+            case MetricType::Cosine:
+            case MetricType::Euclidean:
+            case MetricType::DotProduct:
+                schema.metric = static_cast<MetricType>(metric);
+                break;
+            default:
+                throw std::runtime_error("CollectionStorage: unknown metric");
+        }
+
+        const auto indexType = io::readPod<std::uint8_t>(in);
+        switch (static_cast<IndexType>(indexType)) {
+            case IndexType::Hnsw:
+            case IndexType::BruteForce:
+                schema.indexType = static_cast<IndexType>(indexType);
+                break;
+            default:
+                throw std::runtime_error("CollectionStorage: unknown index type");
+        }
+
+        schema.hnsw.M              = static_cast<std::size_t>(io::readPod<std::uint64_t>(in));
+        schema.hnsw.efConstruction = static_cast<std::size_t>(io::readPod<std::uint64_t>(in));
+        schema.hnsw.efSearch       = static_cast<std::size_t>(io::readPod<std::uint64_t>(in));
+        return schema;
+    }
+}
+
+void CollectionStorage::Save(
+    const Collection& collection,
+    const std::string& path
+)
+{
+    struct _stat sb;
+    if (_stat(path.c_str(), &sb) == 0)
+    {
+        if ((sb.st_mode & _S_IFMT) != _S_IFREG)
+        {
+            throw std::runtime_error("Path is not a regular file");
+        }
+    }
+    else 
+    {
+        if (errno != ENOENT)
+        {
+            throw std::runtime_error("Failed to inspect file");
+        }
+    }
+
+    std::ofstream file(path, std::ios::binary);
+
+    EnsureStreamIsGood(file);
+
+    const char magic[4] = {'V', 'R', 'T', 'X'};
+    io::writeArray(file, magic, 4);
+    io::writePod(file, kFormatVersion);
+    WriteSchema(file, collection.GetSchema());
+    io::writePod(file, static_cast<std::uint64_t>(collection.SlotCount()));  // live vectors only
+
+    const auto& vectors = collection.GetVectors();
+    for (std::size_t slot = 0; slot < vectors.size(); ++slot) {
+        io::writePod(file, static_cast<std::uint8_t>(collection.IsDeleted(slot)));   // 1 = deleted
+        VectorSerializer::write(file, vectors[slot]);
+    }
+
+    std::ostringstream payload(std::ios::binary);
+    collection.GetIndex().Save(payload);
+    const std::string bytes = payload.str();
+
+    io::writePod(file, static_cast<std::uint8_t>(collection.GetSchema().indexType));
+    io::writePod(file, static_cast<std::uint64_t>(bytes.size()));   // must match the uint64 Load reads
+    io::writeArray(file, bytes.data(), bytes.size());
+    file.close();
+
+    EnsureStreamIsGood(file);
+}
+
+Collection CollectionStorage::Load(
+    const std::string& path
+)
+{
+    std::ifstream file(path, std::ios::binary);
+    EnsureStreamIsGood(file);
+
+    char magic[4];
+    io::readArray(file, magic, 4);
+    if (std::memcmp(magic, "VRTX", 4) != 0)
+        throw std::runtime_error("Not a VortexDB file");
+    
+    const auto version = io::readPod<std::uint32_t>(file);
+    if (version != kFormatVersion)
+        throw std::runtime_error("Unsupported file version");
+
+    CollectionSchema schema = ReadSchema(file);
+    const std::uint32_t dimension = schema.dimension;
+
+    const auto count = io::readPod<std::uint64_t>(file);
+    if (count > kMaxVectorCount)
+        throw std::runtime_error("CollectionStorage: too many vectors");
+
+    Collection collection(std::move(schema));
+    for (std::uint64_t i = 0; i < count; ++i)
+    {
+        const auto flag = io::readPod<std::uint8_t>(file);
+        if (flag > 1)
+            throw std::runtime_error("CollectionStorage: invalid deleted flag");
+
+        const bool deleted = flag == 1;
+        Vector v = VectorSerializer::read(file, dimension);
+        // Only live ids must be unique: after an Upsert, a deleted old copy
+        // and the live new copy share the same id.
+        if (!deleted && collection.Contains(v.m_Id))
+            throw std::runtime_error("CollectionStorage: duplicate vector id in file");
+        collection.RestoreSlot(std::move(v), deleted);
+    }
+
+    const auto type   = io::readPod<std::uint8_t>(file);
+    const auto length = io::readPod<std::uint64_t>(file);
+    if (type != static_cast<std::uint8_t>(collection.GetSchema().indexType))
+        throw std::runtime_error("CollectionStorage: index section does not match the schema");
+
+    const auto start = file.tellg();
+    collection.GetIndex().Load(file, collection);
+    if (file.tellg() - start != static_cast<std::streamoff>(length))
+        throw std::runtime_error("CollectionStorage: index section has the wrong length");
+    
+    if (file.peek() != std::char_traits<char>::eof())
+        throw std::runtime_error("CollectionStorage: unexpected bytes after the index section");
+        
+    return collection;
+}
+
+void CollectionStorage::EnsureStreamIsGood(const std::ios& stream)
+{
+    if (!stream)
+    {
+        throw std::runtime_error("File stream operation failed");
+    }
+}
+}

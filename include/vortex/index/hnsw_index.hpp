@@ -1,0 +1,70 @@
+#pragma once 
+#include "vortex/index/index.hpp"
+#include "vortex/index/hnsw_node.hpp"
+#include "vortex/index/hnsw_config.hpp"
+#include "vortex/index/beam_candidate.hpp"
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <optional>
+#include <vector>
+#include <random>
+namespace vortex::index {
+    class HnswIndex : public Index {
+        private:
+            std::uint64_t m_builtAtCompaction = 0;   // collection's compaction count at Build
+            std::vector<HnswNode> m_nodes {};        // each node stores a collection slot
+            std::optional<std::uint32_t> m_entryPoint;
+            std::uint32_t m_maxLevel = 0;
+            std::mt19937 m_rng{42};          // fixed seed = reproducible builds
+            HnswConfig   m_config;
+            double       m_levelMult;        // 1 / ln(M), set in the constructor
+            std::uint32_t RandomLevel();
+            std::uint32_t AddNode(std::uint32_t slot);
+            void Insert(const core::Collection& data, std::uint32_t slot);
+            float ScoreNode(const core::Collection& data, const core::Vector& query, std::uint32_t nodeIdx, float queryNorm) const;
+            const core::Vector& VectorOf(const core::Collection& data, std::uint32_t nodeIdx) const;
+            std::uint32_t GreedySearch(const core::Collection& data, const core::Vector& query, float queryNorm,
+                                      std::uint32_t start, std::uint32_t level) const;
+            // Beam search on one layer (HNSW paper, Algorithm 2). Returns up to `ef` nodes, best first.
+            // liveOnly = true (queries): every node may be walked through, but only live,
+            //   scorable nodes take a place in the result, so `ef` live results are found
+            //   even when the nearest nodes are deleted (same approach as hnswlib).
+            // liveOnly = false (Insert): any node may be returned; deleted nodes are still
+            //   valid neighbors and keep the graph connected.
+            std::vector<Candidate> BeamSearch(const core::Collection& data, const core::Vector& query, float queryNorm,
+                                  std::uint32_t start, std::uint32_t level,
+                                  std::size_t ef, bool liveOnly) const;
+            // Keeps only the `maxLinks` neighbors closest to `nodeIdx` on `layer`.
+            void Prune(const core::Collection& data, std::uint32_t nodeIdx, std::uint32_t layer, std::size_t maxLinks);
+        public:
+            explicit HnswIndex(MetricType type, HnswConfig config = {})
+                : Index(type), m_config(config)
+            {
+                if (m_config.M < 2)
+                    throw std::invalid_argument("HnswConfig::M must be >= 2");
+                if (m_config.efConstruction < m_config.M)
+                    m_config.efConstruction = m_config.M;
+                if (m_config.efSearch == 0)
+                    m_config.efSearch = 1;
+
+                m_levelMult = 1.0 / std::log(static_cast<double>(m_config.M));
+            }
+
+            const HnswConfig& GetConfig() const { return m_config; }
+
+            // Safe to change after Build: only affects queries.
+            void SetEfSearch(std::size_t ef) { m_config.efSearch = ef == 0 ? 1 : ef; }
+
+            void Build(const core::Collection& collection) override;
+            std::vector<core::SearchResult> Search(
+                const core::Collection& data,
+                const core::Vector& query,
+                std::size_t topK
+            ) const override;
+            void Save(std::ostream& out) const override;
+            void Load(std::istream& in, const core::Collection& data) override;
+            void Add(const core::Collection& data, std::uint32_t slot) override;
+    };
+}

@@ -1,0 +1,347 @@
+﻿#include "vortex/index/hnsw_index.hpp"
+#include "vortex/core/collection.hpp"
+#include "vortex/core/distance.hpp"
+#include <limits>
+#include <queue>
+#include <algorithm>
+#include <cmath>
+#include <utility>
+#include "vortex/core/collection.hpp"
+#include "vortex/storage/binary_io.hpp"
+
+namespace vortex::index {
+    namespace io = vortex::storage::io;
+    std::uint32_t HnswIndex::RandomLevel() {
+        std::uniform_real_distribution<double> dist(0.0, 1.0);
+        double r = dist(m_rng);
+        if (r == 0.0) r = std::numeric_limits<double>::min(); // avoid log(0)
+        return static_cast<std::uint32_t>(-std::log(r) * m_levelMult);
+    }
+
+    std::uint32_t HnswIndex::AddNode(std::uint32_t slot) {
+        const std::uint32_t level = RandomLevel();
+        const auto nodeIdx = static_cast<std::uint32_t>(m_nodes.size());
+        m_nodes.emplace_back(slot, level);
+        return nodeIdx;
+    }
+
+    void HnswIndex::Build(const core::Collection& collection) {
+        m_builtAtCompaction = collection.GetCompactionCount();
+        m_nodes.clear();
+        m_nodes.reserve(collection.Count());
+        m_entryPoint.reset();
+        m_maxLevel = 0;
+
+        for (std::size_t slot = 0; slot < collection.SlotCount(); ++slot)
+            if (!collection.IsDeleted(slot))
+                Insert(collection, static_cast<std::uint32_t>(slot));
+    }
+
+    std::vector<core::SearchResult> HnswIndex::Search(
+        const core::Collection& data,
+        const core::Vector& query,
+        std::size_t topK
+    ) const {
+        // Nodes store slot numbers; Compact() renumbered them, so they point at the wrong vectors.
+        if (data.GetCompactionCount() != m_builtAtCompaction)
+            throw std::logic_error("Collection was compacted after Build; rebuild the index");
+
+        if (topK == 0) return std::vector<core::SearchResult>{};
+
+        if (query.m_dimension != data.GetDimension()) 
+            throw std::invalid_argument("Vector dimension mismatch");
+
+        if (m_nodes.size() == 0) return std::vector<core::SearchResult>{};
+
+        float queryNorm = 0.0f;
+        if (m_metric == MetricType::Cosine)
+        {
+            queryNorm = core::Distance::Magnitude(query);          // once per search
+            if (queryNorm == 0.0f)
+                throw std::invalid_argument("Query cannot be a zero vector");
+        }
+
+        // Greedy descent
+        std::uint32_t start = *m_entryPoint;
+        for (std::uint32_t l = m_maxLevel; l > 0; --l)
+            start = GreedySearch(data, query, queryNorm, start, l);
+
+        // Beam search on layer 0
+        const std::size_t ef = std::max(m_config.efSearch, topK);
+        // liveOnly: deleted nodes are walked through but never take a result place,
+        // so up to `ef` live results come back even when the nearest nodes are deleted.
+        std::vector<Candidate> candidates = BeamSearch(data, query, queryNorm, start, 0, ef, /*liveOnly*/ true);
+
+        std::vector<core::SearchResult> results;
+        results.reserve(std::min(topK, candidates.size()));
+        for (const Candidate& c : candidates) {
+            if (results.size() == topK)
+                break;
+            // BeamSearch already left these out; kept as a safety net.
+            if (c.score == -std::numeric_limits<float>::infinity())
+                continue;
+            if (data.IsDeleted(m_nodes[c.nodeIdx].GetVectorId()))
+                continue;
+
+            // VectorOf: node position â†’ the Vector itself; m_Id is the user-facing id
+            // (same id BruteForceIndex returns).
+            results.push_back({ VectorOf(data, c.nodeIdx).m_Id, c.score });
+        }
+
+        return results; 
+    }
+
+    const core::Vector& HnswIndex::VectorOf(const core::Collection& data, std::uint32_t nodeIdx) const {
+        return data.GetVectors()[m_nodes[nodeIdx].GetVectorId()];
+    }
+
+    float HnswIndex::ScoreNode(const core::Collection& data, const core::Vector& query, std::uint32_t nodeIdx, float queryNorm) const {
+        auto s = Score(query, VectorOf(data, nodeIdx), queryNorm);
+        // Unscorable = "infinitely far". NaN (e.g. a zero query vector under cosine
+        // during Insert) is treated the same, so sorting and comparisons stay valid.
+        if (!s || std::isnan(*s))
+            return -std::numeric_limits<float>::infinity();
+        return *s;
+    }
+
+    void HnswIndex::Prune(const core::Collection& data, std::uint32_t nodeIdx, std::uint32_t layer, std::size_t maxLinks) {
+        // Score every neighbor against THIS node's vector (not the newly inserted one).
+        const core::Vector& base = VectorOf(data, nodeIdx);
+        const float baseNorm = core::Distance::Magnitude(base);
+
+        std::vector<Candidate> scored;
+        for (std::uint32_t n : m_nodes[nodeIdx].GetNeighbors(layer))
+            scored.push_back({ ScoreNode(data, base, n, baseNorm), n });
+
+        // Closest first, then keep the best maxLinks.
+        std::sort(scored.begin(), scored.end(),
+                  [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
+
+        // Dropped neighbors keep their link back to this node (one-way edges are fine:
+        // search only follows a node's own outgoing list). Removing those backlinks
+        // could leave nodes with too few links and make them unreachable.
+        // Same behaviour as the HNSW paper and hnswlib.
+        if (scored.size() > maxLinks)
+            scored.resize(maxLinks);
+
+        std::vector<std::uint32_t> kept;
+        kept.reserve(scored.size());
+        for (const Candidate& c : scored)
+            kept.push_back(c.nodeIdx);
+
+        m_nodes[nodeIdx].SetNeighbors(layer, std::move(kept));
+    }
+
+    std::uint32_t HnswIndex::GreedySearch(const core::Collection& data, const core::Vector& query, float queryNorm,
+                                      std::uint32_t start, std::uint32_t level) const 
+    {
+        std::uint32_t current = start;        
+        float beatScore = ScoreNode(data, query, current, queryNorm);       
+        
+        bool improved = true;
+        while (improved) {
+            improved = false;
+            for (std::uint32_t n : m_nodes[current].GetNeighbors(level)) {
+                float s = ScoreNode(data, query, n, queryNorm);
+                if (s > beatScore) {
+                    beatScore = s;
+                    current = n;
+                    improved = true;
+                }
+            }
+        }
+
+        return current;
+    }
+
+    std::vector<Candidate> HnswIndex::BeamSearch(const core::Collection& data, const core::Vector& query, float queryNorm,
+                                  std::uint32_t start, std::uint32_t level,
+                                  std::size_t ef, bool liveOnly) const
+    {
+        auto bestOnTop  = [](const Candidate& a, const Candidate& b) { return a.score < b.score; };
+        auto worstOnTop = [](const Candidate& a, const Candidate& b) { return a.score > b.score; };
+
+        // toVisit: nodes to expand, closest first. Any node, deleted ones too: they are bridges.
+        // best:    the result so far, worst on top so it can be dropped. Only eligible nodes.
+        std::priority_queue<Candidate, std::vector<Candidate>, decltype(bestOnTop)>  toVisit(bestOnTop);
+        std::priority_queue<Candidate, std::vector<Candidate>, decltype(worstOnTop)> best(worstOnTop);
+        std::vector<bool> visited(m_nodes.size(), false);
+
+        // May this node be returned? Deleted or unscorable nodes may not, in a query.
+        auto eligible = [&](const Candidate& c) {
+            if (!liveOnly) return true;
+            return c.score != -std::numeric_limits<float>::infinity()
+                && !data.IsDeleted(m_nodes[c.nodeIdx].GetVectorId());
+        };
+
+        const Candidate first{ ScoreNode(data, query, start, queryNorm), start };
+        toVisit.push(first);
+        if (eligible(first))
+            best.push(first);
+        visited[start] = true;
+
+        while (!toVisit.empty()) {
+            const Candidate cur = toVisit.top();
+            toVisit.pop();
+
+            // Stop only once `best` is full: until then keep walking outward,
+            // through deleted nodes if needed, to find enough live ones.
+            if (best.size() >= ef && cur.score < best.top().score)
+                break;
+
+            for (std::uint32_t n : m_nodes[cur.nodeIdx].GetNeighbors(level)) {
+                if (visited[n]) continue;
+                visited[n] = true;
+
+                const Candidate next{ ScoreNode(data, query, n, queryNorm), n };
+                if (best.size() < ef || next.score > best.top().score) {
+                    toVisit.push(next);                  // always worth walking through
+                    if (eligible(next)) {
+                        best.push(next);
+                        if (best.size() > ef)
+                            best.pop();                  // drop the worst
+                    }
+                }
+            }
+        }
+
+        std::vector<Candidate> result;
+        result.reserve(best.size());
+        while (!best.empty())
+        {
+            result.push_back(best.top());
+            best.pop();
+        }
+
+        std::reverse(result.begin(), result.end());
+        return result;
+    }
+
+    void HnswIndex::Add(const core::Collection& data, std::uint32_t slot) {
+        
+        if (data.GetCompactionCount() != m_builtAtCompaction)
+            throw std::logic_error("Collection was compacted after Build; rebuild the index");
+
+        if (slot >= data.SlotCount())
+            throw std::out_of_range("HnswIndex::Add: no such slot in the collection");
+
+        if (data.IsDeleted(slot))
+            return;   // a tombstone has nothing to index
+
+        Insert(data, slot);
+    }
+
+    void HnswIndex::Insert(const core::Collection& data, std::uint32_t slot) {
+        const std::uint32_t nodeIdx = AddNode(slot);
+        const std::uint32_t level = m_nodes[nodeIdx].GetLevel();
+        
+        // First node: nothing to connect to, it is the graph.
+        if (!m_entryPoint) {
+            m_entryPoint = nodeIdx;
+            m_maxLevel = level;
+            return;
+        }
+
+        const core::Vector& query = VectorOf(data, nodeIdx);   
+        const float queryNorm = core::Distance::Magnitude(query);
+
+        // GREEDY SEARCH 
+        std::uint32_t start = *m_entryPoint;
+        for (std::uint32_t l = m_maxLevel; l > level; --l)
+            start = GreedySearch(data, query, queryNorm, start, l);
+
+
+        // Connect on every layer the node shares with the graph, top to 0.
+        const std::uint32_t topLayer = std::min(level, m_maxLevel);
+        for (std::int64_t l = topLayer; l >= 0; l--) {
+            const auto layer = static_cast<std::uint32_t>(l);
+            const std::size_t maxLinks = (layer == 0) ? 2 * m_config.M : m_config.M;
+
+            std::vector<Candidate> candidates = BeamSearch(data, query, queryNorm, start, layer, m_config.efConstruction, /*liveOnly*/ false);
+            for (std::size_t i = 0; i < candidates.size() && i < m_config.M; i++) {
+                const std::uint32_t other = candidates[i].nodeIdx; // node position, not vector id
+                if (other == nodeIdx) continue;  // both are node positions
+                m_nodes[nodeIdx].AddNeighbor(layer, other); // new to other
+                m_nodes[other].AddNeighbor(layer, nodeIdx); // other to new
+
+                // If `other` now has too many links, keep only its closest ones.
+                // A close new node can replace a far old link this way.
+                if (m_nodes[other].GetNeighbors(layer).size() > maxLinks)
+                    Prune(data, other, layer, maxLinks);
+            }
+            start = candidates[0].nodeIdx; 
+        }
+      
+
+        // Only now, with the node linked, may it become the entry point.
+        if (level > m_maxLevel) {
+            m_entryPoint = nodeIdx;
+            m_maxLevel = level;
+        }
+    }
+
+    void HnswIndex::Save(std::ostream& out) const {
+       io::writePod(out, m_entryPoint.value_or(0));
+       io::writePod(out, m_maxLevel);
+       io::writePod(out, static_cast<std::uint64_t>(m_nodes.size()));
+
+       for (const HnswNode& node : m_nodes) {
+         io::writePod(out, node.GetVectorId());
+         io::writePod(out, node.GetLevel());
+
+         for (std::size_t layer = 0; layer <= node.GetLevel(); ++layer) {
+            const auto& neighbors = node.GetNeighbors(layer);
+            
+            io::writePod(out, static_cast<std::uint32_t>(neighbors.size()));
+            for (std::uint32_t n : neighbors)
+                io::writePod(out, n);
+         }
+       }
+    }
+
+    void HnswIndex::Load(std::istream& in, const core::Collection& data) {
+        const auto entry = io::readPod<std::uint32_t>(in);
+        const auto maxLevel = io::readPod<std::uint32_t>(in);
+        const auto nodeCount = io::readPod<std::uint64_t>(in);
+
+        if (nodeCount > data.SlotCount())
+            throw std::runtime_error("HNSW: more nodes than slots");
+        if (nodeCount > 0 && entry >= nodeCount)
+            throw std::runtime_error("HNSW: entry point out of range");
+        std::vector<HnswNode> nodes;                    
+        nodes.reserve(nodeCount);
+        std::vector<bool> seen(data.SlotCount(), false); 
+        for (std::size_t i = 0; i < nodeCount; ++i) {
+            const auto slot = io::readPod<std::uint32_t>(in);
+            const auto level = io::readPod<std::uint32_t>(in);
+            if (slot >= data.SlotCount()) throw std::runtime_error("HNSW: slot out of range");
+            if (seen[slot]) throw std::runtime_error("HNSW: slot used by two nodes");   // only after the range check
+            if (level > 64) throw std::runtime_error("HNSW: level too high");
+            seen[slot] = true;
+            HnswNode node(slot, level);
+            for (std::size_t layer = 0; layer <= level; ++layer) {
+                const auto count = io::readPod<std::uint32_t>(in);
+                const std::size_t maxLinks = (layer == 0) ? 2 * m_config.M : m_config.M;
+                if (count > maxLinks)
+                    throw std::runtime_error("HNSW: too many neighbors");
+
+                std::vector<std::uint32_t> neighbors(count);
+                for (auto& n: neighbors) {
+                    n = io::readPod<std::uint32_t>(in);
+                    if (n >= nodeCount) throw std::runtime_error("HNSW: neighbor out of range");
+                }
+
+                node.SetNeighbors(layer, std::move(neighbors));
+            }
+
+           nodes.push_back(std::move(node));
+        }
+        if (nodeCount > 0 && nodes[entry].GetLevel() != maxLevel)
+            throw std::runtime_error("HNSW: max level does not match the entry point");
+
+        m_nodes = std::move(nodes);                  
+        m_entryPoint = nodeCount > 0 ? std::optional{entry} : std::nullopt;
+        m_maxLevel = maxLevel;
+        m_builtAtCompaction = data.GetCompactionCount();   
+    }
+}

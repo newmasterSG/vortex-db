@@ -1,0 +1,29 @@
+# Build output (CMake build dirs; GoogleTest is downloaded into build/_deps)
+build/
+out/
+cmake-build-*/
+
+# Personal CMake settings
+CMakeUserPresets.json
+
+# IDE files
+.vs/
+.idea/
+*.user
+*.suo
+
+# VS Code: keep shared settings, ignore personal ones
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+
+# Data files written by the demo and tests
+*.vdb
+*.vdb.tmp
+*.log
+
+# OS junk
+Thumbs.db
+.DS_Store
