@@ -14,7 +14,11 @@ namespace vortex::storage {
     #ifdef _WIN32
         void SyncFile(const std::string& path) 
         {
-            HANDLE h = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr,
+            // Share everything: the file may still be open elsewhere in this process
+            // (WalWriter keeps its stream open). FlushFileBuffers flushes the file's
+            // cache as a whole, so bytes written through that other handle are included.
+            HANDLE h = CreateFileA(path.c_str(), GENERIC_WRITE,
+                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (h == INVALID_HANDLE_VALUE)
                 throw std::runtime_error("SyncFile: cannot open file");

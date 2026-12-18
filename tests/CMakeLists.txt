@@ -18,6 +18,8 @@ add_executable(vortexdb_tests
     storage/binary_io_test.cpp
     storage/vector_serializer_test.cpp
     storage/collection_storage_test.cpp
+    storage/crc32_test.cpp
+    storage/wal_test.cpp
 )
 
 target_link_libraries(vortexdb_tests

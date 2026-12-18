@@ -101,8 +101,10 @@ void CollectionStorage::Save(
         }
     }
     const std::string tmpPath = path + ".tmp";
-    std::ofstream file(path, std::ios::binary);
     {
+        // Write to the temp file; the real file is only replaced by the rename below.
+        // The block ends the stream's lifetime: Windows can't rename an open file.
+        std::ofstream file(tmpPath, std::ios::binary | std::ios::trunc);
         EnsureStreamIsGood(file);
 
         const char magic[4] = {'V', 'R', 'T', 'X'};
