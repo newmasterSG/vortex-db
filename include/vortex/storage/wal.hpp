@@ -33,7 +33,9 @@ namespace vortex::storage {
         // Opens the log for appending; creates it if missing.
         // If the log may end with a torn record (after a crash), cut it to
         // WalReader::ValidEnd() first, or new records would be unreadable.
-        WalWriter(const std::string& path, std::uint64_t nextLsn);
+        // syncEachAppend = false: records are written but not forced to disk. They
+        // survive a crashed process (the OS still has them), but not power loss.
+        WalWriter(const std::string& path, std::uint64_t nextLsn, bool syncEachAppend = true);
 
         // Writes the record, syncs it to disk, and returns its LSN.
         //
@@ -60,6 +62,7 @@ namespace vortex::storage {
         std::uint64_t m_nextLsn {};
         std::uint64_t m_size    {};     // file size = end of the last good record
         bool          m_broken  {false};
+        bool          m_sync    {true};
         std::optional<std::size_t> m_failAfterBytes;
     };
 

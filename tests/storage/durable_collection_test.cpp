@@ -511,3 +511,102 @@ TEST_F(DurableCollectionTest, HnswSearchIsTheSameAfterCrashAndAfterCheckpoint) {
     for (std::size_t i = 0; i < queries.size(); ++i)
         EXPECT_EQ(ids(d.Search(queries[i], 10)), expected[i]) << "query " << i;
 }
+
+// ── Memory limit ────────────────────────────────────────────────────────────
+
+namespace {
+    std::uint64_t OneSlot() {
+        return DurableCollection::EstimateSlotBytes(Vector(1, {0.0f, 0.0f}),
+                                                    CollectionSchema{.dimension = 2, .indexType = IndexType::BruteForce});
+    }
+}
+
+TEST_F(DurableCollectionTest, MemoryEstimateGrowsWithDataAndMetadata) {
+    const CollectionSchema bf = Schema();
+    const CollectionSchema hnsw = Schema(IndexType::Hnsw);
+    const Vector plain(1, {1.0f, 2.0f});
+    const Vector tagged(1, {1.0f, 2.0f}, {{"title", std::string(1000, 'x')}});
+
+    EXPECT_GT(DurableCollection::EstimateSlotBytes(tagged, bf), DurableCollection::EstimateSlotBytes(plain, bf) + 1000);
+    EXPECT_GT(DurableCollection::EstimateSlotBytes(plain, hnsw), DurableCollection::EstimateSlotBytes(plain, bf));
+
+    auto d = DurableCollection::Create(dir, bf, NoAuto());
+    EXPECT_EQ(d.MemoryBytes(), 0u);
+    d.AddVector(plain);
+    EXPECT_EQ(d.MemoryBytes(), DurableCollection::EstimateSlotBytes(plain, bf));
+}
+
+TEST_F(DurableCollectionTest, NoLimitByDefault) {
+    auto d = DurableCollection::Create(dir, Schema(), NoAuto());
+    for (std::uint64_t id = 1; id <= 1000; ++id)
+        d.AddVector(V(id, 1.0f, static_cast<float>(id)));
+    EXPECT_EQ(d.Get().Count(), 1000u);
+}
+
+TEST_F(DurableCollectionTest, AddOverTheLimitThrowsAndLogsNothing) {
+    DurableOptions o = NoAuto();
+    o.maxMemoryBytes = 3 * OneSlot();
+    auto d = DurableCollection::Create(dir, Schema(), o);
+    for (std::uint64_t id = 1; id <= 3; ++id)
+        d.AddVector(V(id, 1.0f, static_cast<float>(id)));
+
+    const auto walSize = fs::file_size(WalPath());
+    EXPECT_THROW(d.AddVector(V(4, 1.0f, 4.0f)), std::length_error);
+    EXPECT_THROW(d.Upsert(V(4, 1.0f, 4.0f)), std::length_error);
+    EXPECT_EQ(fs::file_size(WalPath()), walSize);   // validate before log
+    EXPECT_EQ(d.Get().Count(), 3u);
+}
+
+TEST_F(DurableCollectionTest, RemoveIsAlwaysAllowedAndFreesRoomViaCompaction) {
+    DurableOptions o = NoAuto();
+    o.maxMemoryBytes = 3 * OneSlot();
+    auto d = DurableCollection::Create(dir, Schema(), o);
+    for (std::uint64_t id = 1; id <= 3; ++id)
+        d.AddVector(V(id, 1.0f, static_cast<float>(id)));
+
+    d.RemoveVector(2);                       // a tombstone: still uses memory
+    EXPECT_EQ(d.MemoryBytes(), 3 * OneSlot());
+    EXPECT_NO_THROW(d.AddVector(V(4, 1.0f, 4.0f)));   // compacts first, then fits
+    EXPECT_EQ(d.Get().DeletedCount(), 0u);
+    EXPECT_EQ(d.MemoryBytes(), 3 * OneSlot());
+}
+
+TEST_F(DurableCollectionTest, UpsertOfExistingIdNeedsRoomForTheNewCopy) {
+    DurableOptions o = NoAuto();
+    o.maxMemoryBytes = 2 * OneSlot();
+    auto d = DurableCollection::Create(dir, Schema(), o);
+    d.AddVector(V(1, 1.0f, 0.0f));
+    d.AddVector(V(2, 0.0f, 1.0f));
+    // Full, nothing to compact: the new copy has no room until the old one is gone.
+    EXPECT_THROW(d.Upsert(V(1, 5.0f, 5.0f)), std::length_error);
+    d.RemoveVector(2);
+    EXPECT_NO_THROW(d.Upsert(V(1, 5.0f, 5.0f)));
+    EXPECT_EQ(d.Get().GetVector(1)->m_values, (std::vector<float>{5.0f, 5.0f}));
+}
+
+TEST_F(DurableCollectionTest, MemoryIsCountedAgainAfterReopen) {
+    std::uint64_t before = 0;
+    {
+        auto d = DurableCollection::Create(dir, Schema(IndexType::Hnsw), NoAuto());
+        for (std::uint64_t id = 1; id <= 20; ++id)
+            d.AddVector(Vector(id, {1.0f, static_cast<float>(id)}, {{"n", static_cast<std::int64_t>(id)}}));
+        d.RemoveVector(5);
+        before = d.MemoryBytes();
+    }   // crash: part of it comes back from the log
+    auto d = DurableCollection::Open(dir, NoAuto());
+    EXPECT_EQ(d.MemoryBytes(), before);
+}
+
+TEST_F(DurableCollectionTest, ReplayIgnoresTheLimit) {
+    {
+        auto d = DurableCollection::Create(dir, Schema(), NoAuto());
+        for (std::uint64_t id = 1; id <= 10; ++id)
+            d.AddVector(V(id, 1.0f, static_cast<float>(id)));
+    }
+    // A smaller limit later must not lose data that was already accepted.
+    DurableOptions o = NoAuto();
+    o.maxMemoryBytes = OneSlot();
+    auto d = DurableCollection::Open(dir, o);
+    EXPECT_EQ(d.Get().Count(), 10u);
+    EXPECT_THROW(d.AddVector(V(11, 1.0f, 11.0f)), std::length_error);
+}

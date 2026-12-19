@@ -24,6 +24,8 @@ add_executable(vortexdb_tests
     storage/wal_test.cpp
     storage/durable_collection_test.cpp
     storage/crash_test.cpp
+    storage/file_lock_test.cpp
+    storage/database_test.cpp
 )
 
 target_link_libraries(vortexdb_tests

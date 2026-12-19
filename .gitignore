@@ -19,7 +19,8 @@ CMakeUserPresets.json
 !.vscode/launch.json
 !.vscode/extensions.json
 
-# Data files written by the demo and tests
+# Data written by the demo and tests (a database folder: LOCK, vortex.conf, collections/)
+data/
 *.vdb
 *.vdb.tmp
 *.log
