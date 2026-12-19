@@ -13,10 +13,12 @@ namespace vortex::index {
             void Add(const core::Collection&, std::uint32_t) override {}   // nothing to update
             void Save(std::ostream& out) const override {}
             void Load(std::istream& in, const core::Collection& data) override {}
+            using Index::Search;   // keep the unfiltered Search(data, query, topK) visible
             std::vector<core::SearchResult> Search(
                 const core::Collection& data,
                 const core::Vector& query,
-                std::size_t topK
+                std::size_t topK,
+                const core::Filter& filter
             ) const override;
     };
 }

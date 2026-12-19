@@ -1,6 +1,8 @@
 #include <vortex/storage/collection_storage.hpp>
 #include <vortex/storage/binary_io.hpp>
 #include <vortex/storage/vector_serializer.hpp>
+#include <vortex/storage/file_sync.hpp>
+#include <vortex/storage/fail_point.hpp>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -9,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <utility>
+#include <filesystem>
 
 namespace vortex::storage {
 using core::Collection;
@@ -17,13 +20,16 @@ using core::Vector;
 using index::IndexType;
 using index::MetricType;
 
-// File layout, version 3:
+// File layout (version number, still 3):
 //   [char[4] "VRTX"][uint32 version = 3]
+//   [uint64 lastLsn]   last WAL record contained in this snapshot (0 = none)
 //   schema: [string name][uint32 dimension][uint8 metric][uint8 index type]
 //           [uint64 hnsw.M][uint64 hnsw.efConstruction][uint64 hnsw.efSearch]
-//   [uint64 vector count]
-//   vectors, see VectorSerializer
-// Deleted (tombstoned) vectors are not written, so saving also compacts.
+//   [uint64 slot count]
+//   per slot: [uint8 deleted (0/1)][vector, see VectorSerializer]
+//             deleted slots are written too, so slot numbers match the saved index
+//   index section: [uint8 index type][uint64 payload length][payload, see Index::Save]
+//   nothing after the index section
 // Older versions are rejected: there is no saved data worth migrating yet.
 namespace {
     constexpr std::uint32_t kFormatVersion  = 3;
@@ -80,7 +86,8 @@ namespace {
 
 void CollectionStorage::Save(
     const Collection& collection,
-    const std::string& path
+    const std::string& path,
+    std::uint64_t lastLsn
 )
 {
     struct _stat sb;
@@ -98,36 +105,56 @@ void CollectionStorage::Save(
             throw std::runtime_error("Failed to inspect file");
         }
     }
+    const std::string tmpPath = path + ".tmp";
+    {
+        // Write to the temp file; the real file is only replaced by the rename below.
+        // The block ends the stream's lifetime: Windows can't rename an open file.
+        std::ofstream file(tmpPath, std::ios::binary | std::ios::trunc);
+        EnsureStreamIsGood(file);
 
-    std::ofstream file(path, std::ios::binary);
+        const char magic[4] = {'V', 'R', 'T', 'X'};
+        io::writeArray(file, magic, 4);
+        io::writePod(file, kFormatVersion);
+        io::writePod(file, lastLsn);
+        WriteSchema(file, collection.GetSchema());
+        io::writePod(file, static_cast<std::uint64_t>(collection.SlotCount()));  // all slots, deleted ones too
 
-    EnsureStreamIsGood(file);
+        const auto& vectors = collection.GetVectors();
+        for (std::size_t slot = 0; slot < vectors.size(); ++slot) {
+            io::writePod(file, static_cast<std::uint8_t>(collection.IsDeleted(slot)));   // 1 = deleted
+            VectorSerializer::write(file, vectors[slot]);
+        }
 
-    const char magic[4] = {'V', 'R', 'T', 'X'};
-    io::writeArray(file, magic, 4);
-    io::writePod(file, kFormatVersion);
-    WriteSchema(file, collection.GetSchema());
-    io::writePod(file, static_cast<std::uint64_t>(collection.SlotCount()));  // live vectors only
+        file.flush();
+        FailPoint("save.mid_write");    // vectors written, index section not yet
 
-    const auto& vectors = collection.GetVectors();
-    for (std::size_t slot = 0; slot < vectors.size(); ++slot) {
-        io::writePod(file, static_cast<std::uint8_t>(collection.IsDeleted(slot)));   // 1 = deleted
-        VectorSerializer::write(file, vectors[slot]);
+        std::ostringstream payload(std::ios::binary);
+        collection.GetIndex().Save(payload);
+        const std::string bytes = payload.str();
+
+        io::writePod(file, static_cast<std::uint8_t>(collection.GetSchema().indexType));
+        io::writePod(file, static_cast<std::uint64_t>(bytes.size()));   // must match the uint64 Load reads
+        io::writeArray(file, bytes.data(), bytes.size());
+        file.close();
+
+        EnsureStreamIsGood(file);
     }
-
-    std::ostringstream payload(std::ios::binary);
-    collection.GetIndex().Save(payload);
-    const std::string bytes = payload.str();
-
-    io::writePod(file, static_cast<std::uint8_t>(collection.GetSchema().indexType));
-    io::writePod(file, static_cast<std::uint64_t>(bytes.size()));   // must match the uint64 Load reads
-    io::writeArray(file, bytes.data(), bytes.size());
-    file.close();
-
-    EnsureStreamIsGood(file);
+    
+    FailPoint("save.before_sync");
+    SyncFile(tmpPath);
+    FailPoint("save.before_rename");
+    std::filesystem::rename(tmpPath, path);
+    FailPoint("save.after_rename");
 }
 
 Collection CollectionStorage::Load(
+    const std::string& path
+)
+{
+    return LoadSnapshot(path).collection;
+}
+
+Snapshot CollectionStorage::LoadSnapshot(
     const std::string& path
 )
 {
@@ -138,10 +165,12 @@ Collection CollectionStorage::Load(
     io::readArray(file, magic, 4);
     if (std::memcmp(magic, "VRTX", 4) != 0)
         throw std::runtime_error("Not a VortexDB file");
-    
+
     const auto version = io::readPod<std::uint32_t>(file);
     if (version != kFormatVersion)
         throw std::runtime_error("Unsupported file version");
+
+    const auto lastLsn = io::readPod<std::uint64_t>(file);
 
     CollectionSchema schema = ReadSchema(file);
     const std::uint32_t dimension = schema.dimension;
@@ -178,8 +207,8 @@ Collection CollectionStorage::Load(
     
     if (file.peek() != std::char_traits<char>::eof())
         throw std::runtime_error("CollectionStorage: unexpected bytes after the index section");
-        
-    return collection;
+
+    return Snapshot{std::move(collection), lastLsn};
 }
 
 void CollectionStorage::EnsureStreamIsGood(const std::ios& stream)

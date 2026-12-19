@@ -40,7 +40,8 @@ namespace vortex::index {
     std::vector<core::SearchResult> HnswIndex::Search(
         const core::Collection& data,
         const core::Vector& query,
-        std::size_t topK
+        std::size_t topK,
+        const core::Filter& filter
     ) const {
         // Nodes store slot numbers; Compact() renumbered them, so they point at the wrong vectors.
         if (data.GetCompactionCount() != m_builtAtCompaction)
@@ -48,17 +49,25 @@ namespace vortex::index {
 
         if (topK == 0) return std::vector<core::SearchResult>{};
 
-        if (query.m_dimension != data.GetDimension()) 
-            throw std::invalid_argument("Vector dimension mismatch");
+        const float queryNorm = PrepareQuery(data, query);
 
         if (m_nodes.size() == 0) return std::vector<core::SearchResult>{};
 
-        float queryNorm = 0.0f;
-        if (m_metric == MetricType::Cosine)
-        {
-            queryNorm = core::Distance::Magnitude(query);          // once per search
-            if (queryNorm == 0.0f)
-                throw std::invalid_argument("Query cannot be a zero vector");
+        const std::size_t ef = std::max(m_config.efSearch, topK);
+
+        // A strict filter: count the matches, stopping as soon as there are "many".
+        // If there are few, scoring just those is cheaper than walking the graph
+        // through thousands of non-matching nodes to find them.
+        if (!filter.IsAll()) {
+            const std::size_t limit = ExactSearchLimit(ef);
+            std::size_t matching = 0;
+            const auto& vectors = data.GetVectors();
+            for (std::size_t slot = 0; slot < vectors.size() && matching <= limit; ++slot)
+                if (!data.IsDeleted(slot) && filter.Matches(vectors[slot].m_metadata))
+                    ++matching;
+
+            if (matching <= limit)
+                return ExactSearch(data, query, queryNorm, topK, filter);
         }
 
         // Greedy descent
@@ -66,11 +75,9 @@ namespace vortex::index {
         for (std::uint32_t l = m_maxLevel; l > 0; --l)
             start = GreedySearch(data, query, queryNorm, start, l);
 
-        // Beam search on layer 0
-        const std::size_t ef = std::max(m_config.efSearch, topK);
-        // liveOnly: deleted nodes are walked through but never take a result place,
-        // so up to `ef` live results come back even when the nearest nodes are deleted.
-        std::vector<Candidate> candidates = BeamSearch(data, query, queryNorm, start, 0, ef, /*liveOnly*/ true);
+        // Beam search on layer 0. Deleted and non-matching nodes are walked through but
+        // never take a result place, so up to `ef` eligible results come back.
+        std::vector<Candidate> candidates = BeamSearch(data, query, queryNorm, start, 0, ef, &filter);
 
         std::vector<core::SearchResult> results;
         results.reserve(std::min(topK, candidates.size()));
@@ -81,6 +88,8 @@ namespace vortex::index {
             if (c.score == -std::numeric_limits<float>::infinity())
                 continue;
             if (data.IsDeleted(m_nodes[c.nodeIdx].GetVectorId()))
+                continue;
+            if (!filter.Matches(VectorOf(data, c.nodeIdx).m_metadata))
                 continue;
 
             // VectorOf: node position â†’ the Vector itself; m_Id is the user-facing id
@@ -156,7 +165,7 @@ namespace vortex::index {
 
     std::vector<Candidate> HnswIndex::BeamSearch(const core::Collection& data, const core::Vector& query, float queryNorm,
                                   std::uint32_t start, std::uint32_t level,
-                                  std::size_t ef, bool liveOnly) const
+                                  std::size_t ef, const core::Filter* resultFilter) const
     {
         auto bestOnTop  = [](const Candidate& a, const Candidate& b) { return a.score < b.score; };
         auto worstOnTop = [](const Candidate& a, const Candidate& b) { return a.score > b.score; };
@@ -167,11 +176,14 @@ namespace vortex::index {
         std::priority_queue<Candidate, std::vector<Candidate>, decltype(worstOnTop)> best(worstOnTop);
         std::vector<bool> visited(m_nodes.size(), false);
 
-        // May this node be returned? Deleted or unscorable nodes may not, in a query.
+        // May this node be returned? In a query: only live, scorable, matching nodes.
+        const bool filtering = resultFilter != nullptr && !resultFilter->IsAll();
         auto eligible = [&](const Candidate& c) {
-            if (!liveOnly) return true;
-            return c.score != -std::numeric_limits<float>::infinity()
-                && !data.IsDeleted(m_nodes[c.nodeIdx].GetVectorId());
+            if (resultFilter == nullptr) return true;      // Insert: any node
+            if (c.score == -std::numeric_limits<float>::infinity()) return false;
+            const std::uint32_t slot = m_nodes[c.nodeIdx].GetVectorId();
+            if (data.IsDeleted(slot)) return false;
+            return !filtering || resultFilter->Matches(data.GetVectors()[slot].m_metadata);
         };
 
         const Candidate first{ ScoreNode(data, query, start, queryNorm), start };
@@ -257,7 +269,7 @@ namespace vortex::index {
             const auto layer = static_cast<std::uint32_t>(l);
             const std::size_t maxLinks = (layer == 0) ? 2 * m_config.M : m_config.M;
 
-            std::vector<Candidate> candidates = BeamSearch(data, query, queryNorm, start, layer, m_config.efConstruction, /*liveOnly*/ false);
+            std::vector<Candidate> candidates = BeamSearch(data, query, queryNorm, start, layer, m_config.efConstruction, /*resultFilter*/ nullptr);
             for (std::size_t i = 0; i < candidates.size() && i < m_config.M; i++) {
                 const std::uint32_t other = candidates[i].nodeIdx; // node position, not vector id
                 if (other == nodeIdx) continue;  // both are node positions

@@ -2,11 +2,18 @@ add_library(vortex_core
     core/collection.cpp
     core/distance.cpp
     core/vector.cpp
+    core/filter.cpp
+    core/index/index.cpp
     core/index/brute_force_index.cpp
     storage/collection_storage.cpp
     storage/vector_serializer.cpp
     core/index/hnsw_node.cpp
     core/index/hnsw_index.cpp
+    storage/file_sync.cpp
+    storage/wal.cpp
+    storage/crc32.cpp
+    storage/durable_collection.cpp
+    storage/fail_point.cpp
 )
 
 add_library(vortex::core ALIAS vortex_core)

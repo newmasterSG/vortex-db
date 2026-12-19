@@ -40,10 +40,13 @@ protected:
     // Only the layout is fixed; `version` can be anything, to test rejection.
     void WriteHeader(const char (&magic)[5], std::uint32_t version,
                      std::uint32_t dimension, std::uint64_t count,
-                     std::uint8_t metric = 0, std::uint8_t indexType = kBruteForce) {
+                     std::uint8_t metric = 0, std::uint8_t indexType = kBruteForce,
+                     std::uint64_t lastLsn = 0) {
         std::ofstream out(path, std::ios::binary);
         io::writeArray(out, magic, 4);
         io::writePod(out, version);
+        io::writePod(out, lastLsn);
+
         io::writeString(out, "test", 100);        // name
         io::writePod(out, dimension);
         io::writePod(out, metric);
@@ -233,13 +236,74 @@ TEST_F(CollectionStorageTest, FileSizeMatchesFormat) {
     c.AddVector(Vector(2, {4.0f, 5.0f, 6.0f}));
     CollectionStorage::Save(c, path.string());
 
-    // header: magic(4) + version(4)
+    // header: magic(4) + version(4) + lastLsn(8)
     //       + schema: name length(4) + name(0) + dimension(4) + metric(1) + index type(1)
     //                 + 3 x hnsw(8)                                = 34
-    //       + count(8)                                             -> 50
+    //       + count(8)                                             -> 58
     // slot: deleted flag(1) + id(8) + 3 floats(12) + metadata count(4) = 25, two of them = 50
     // index section: type(1) + length(8) + empty payload                = 9
-    EXPECT_EQ(fs::file_size(path), 50u + 50u + 9u);
+    EXPECT_EQ(fs::file_size(path), 58u + 50u + 9u);
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot LSN
+// ---------------------------------------------------------------------------
+TEST_F(CollectionStorageTest, LastLsnDefaultsToZero) {
+    Collection c(CollectionSchema{.dimension = 2});
+    c.AddVector(Vector(1, {1.0f, 2.0f}));
+    CollectionStorage::Save(c, path.string());
+
+    const Snapshot snap = CollectionStorage::LoadSnapshot(path.string());
+    EXPECT_EQ(snap.lastLsn, 0u);
+    EXPECT_EQ(snap.collection.Count(), 1u);
+}
+
+TEST_F(CollectionStorageTest, LastLsnRoundTrips) {
+    const std::uint64_t lsn = (std::uint64_t{1} << 40) + 123;   // more than 32 bits
+    Collection c(CollectionSchema{.dimension = 2});
+    c.AddVector(Vector(1, {1.0f, 2.0f}));
+    c.AddVector(Vector(2, {3.0f, 4.0f}));
+    CollectionStorage::Save(c, path.string(), lsn);
+
+    const Snapshot snap = CollectionStorage::LoadSnapshot(path.string());
+    EXPECT_EQ(snap.lastLsn, lsn);
+    EXPECT_EQ(snap.collection.Count(), 2u);
+    ASSERT_NE(snap.collection.GetVector(2), nullptr);
+    EXPECT_EQ(snap.collection.GetVector(2)->m_values, (std::vector<float>{3.0f, 4.0f}));
+}
+
+TEST_F(CollectionStorageTest, SavingAgainReplacesLastLsn) {
+    Collection c(CollectionSchema{.dimension = 2});
+    CollectionStorage::Save(c, path.string(), 10);
+    CollectionStorage::Save(c, path.string(), 25);
+    EXPECT_EQ(CollectionStorage::LoadSnapshot(path.string()).lastLsn, 25u);
+}
+
+TEST_F(CollectionStorageTest, HandWrittenLastLsnIsRead) {
+    WriteHeader("VRTX", kVersion, 2, 0, /*metric*/ 0, kBruteForce, /*lastLsn*/ 77);
+    AppendIndexSection();
+    EXPECT_EQ(CollectionStorage::LoadSnapshot(path.string()).lastLsn, 77u);
+}
+
+TEST_F(CollectionStorageTest, SaveLeavesNoTempFile) {
+    Collection c(CollectionSchema{.dimension = 2});
+    CollectionStorage::Save(c, path.string(), 1);
+    CollectionStorage::Save(c, path.string(), 2);
+    EXPECT_TRUE(fs::exists(path));
+    EXPECT_FALSE(fs::exists(path.string() + ".tmp"));
+}
+
+TEST_F(CollectionStorageTest, LeftoverTempFileIsIgnoredByLoad) {
+    Collection c(CollectionSchema{.dimension = 2});
+    c.AddVector(Vector(1, {1.0f, 2.0f}));
+    CollectionStorage::Save(c, path.string(), 5);
+
+    { std::ofstream junk(path.string() + ".tmp", std::ios::binary); junk << "half-written junk"; }
+
+    const Snapshot snap = CollectionStorage::LoadSnapshot(path.string());
+    EXPECT_EQ(snap.lastLsn, 5u);
+    EXPECT_EQ(snap.collection.Count(), 1u);
+    fs::remove(path.string() + ".tmp");
 }
 
 // ---------------------------------------------------------------------------

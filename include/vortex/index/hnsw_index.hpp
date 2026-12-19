@@ -28,14 +28,19 @@ namespace vortex::index {
             std::uint32_t GreedySearch(const core::Collection& data, const core::Vector& query, float queryNorm,
                                       std::uint32_t start, std::uint32_t level) const;
             // Beam search on one layer (HNSW paper, Algorithm 2). Returns up to `ef` nodes, best first.
-            // liveOnly = true (queries): every node may be walked through, but only live,
-            //   scorable nodes take a place in the result, so `ef` live results are found
-            //   even when the nearest nodes are deleted (same approach as hnswlib).
-            // liveOnly = false (Insert): any node may be returned; deleted nodes are still
-            //   valid neighbors and keep the graph connected.
+            // resultFilter != nullptr (queries): every node may be walked through, but only
+            //   live, scorable nodes that match the filter take a place in the result, so `ef`
+            //   eligible results are found even when the nearest nodes are deleted or don't
+            //   match (same approach as hnswlib). They still serve as bridges.
+            // resultFilter == nullptr (Insert): any node may be returned; deleted nodes are
+            //   still valid neighbors and keep the graph connected.
             std::vector<Candidate> BeamSearch(const core::Collection& data, const core::Vector& query, float queryNorm,
                                   std::uint32_t start, std::uint32_t level,
-                                  std::size_t ef, bool liveOnly) const;
+                                  std::size_t ef, const core::Filter* resultFilter) const;
+
+            // A filter matching at most this many vectors is answered by exact search:
+            // walking the graph to find so few would visit most of it anyway.
+            std::size_t ExactSearchLimit(std::size_t ef) const { return ef * 20; }
             // Keeps only the `maxLinks` neighbors closest to `nodeIdx` on `layer`.
             void Prune(const core::Collection& data, std::uint32_t nodeIdx, std::uint32_t layer, std::size_t maxLinks);
         public:
@@ -58,10 +63,12 @@ namespace vortex::index {
             void SetEfSearch(std::size_t ef) { m_config.efSearch = ef == 0 ? 1 : ef; }
 
             void Build(const core::Collection& collection) override;
+            using Index::Search;   // keep the unfiltered Search(data, query, topK) visible
             std::vector<core::SearchResult> Search(
                 const core::Collection& data,
                 const core::Vector& query,
-                std::size_t topK
+                std::size_t topK,
+                const core::Filter& filter
             ) const override;
             void Save(std::ostream& out) const override;
             void Load(std::istream& in, const core::Collection& data) override;

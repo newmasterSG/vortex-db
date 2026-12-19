@@ -82,7 +82,9 @@ namespace vortex::core {
 
             // No destructor, move or copy declared (Rule of Zero): the generated ones are
             // correct. Moving is cheap and needs no rebuild; copying is blocked by unique_ptr.
-            std::vector<SearchResult> Search(const Vector& query, std::size_t topK) const;
+            // The topK closest vectors whose metadata matches `filter` (default: all).
+            std::vector<SearchResult> Search(const Vector& query, std::size_t topK,
+                                             const Filter& filter = Filter::All()) const;
 
         private:
             void ValidateDimension(const Vector& vector) const;
