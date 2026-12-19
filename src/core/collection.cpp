@@ -115,8 +115,9 @@ namespace vortex::core {
         throw std::invalid_argument("Unknown index type");
     }
 
-    std::vector<SearchResult> Collection::Search(const Vector& query, std::size_t topK) const {
-        return m_index->Search(*this, query, topK);
+    std::vector<SearchResult> Collection::Search(const Vector& query, std::size_t topK,
+                                                 const Filter& filter) const {
+        return m_index->Search(*this, query, topK, filter);
     }
 
     void Collection::RestoreSlot(Vector v, bool deleted) {

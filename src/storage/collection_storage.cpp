@@ -2,6 +2,7 @@
 #include <vortex/storage/binary_io.hpp>
 #include <vortex/storage/vector_serializer.hpp>
 #include <vortex/storage/file_sync.hpp>
+#include <vortex/storage/fail_point.hpp>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -124,6 +125,9 @@ void CollectionStorage::Save(
             VectorSerializer::write(file, vectors[slot]);
         }
 
+        file.flush();
+        FailPoint("save.mid_write");    // vectors written, index section not yet
+
         std::ostringstream payload(std::ios::binary);
         collection.GetIndex().Save(payload);
         const std::string bytes = payload.str();
@@ -136,8 +140,11 @@ void CollectionStorage::Save(
         EnsureStreamIsGood(file);
     }
     
+    FailPoint("save.before_sync");
     SyncFile(tmpPath);
+    FailPoint("save.before_rename");
     std::filesystem::rename(tmpPath, path);
+    FailPoint("save.after_rename");
 }
 
 Collection CollectionStorage::Load(

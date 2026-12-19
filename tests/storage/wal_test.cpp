@@ -252,6 +252,56 @@ TEST_F(WalTest, AppendAfterTornTailWithoutCuttingIsLost) {
     EXPECT_EQ(ReadAll().size(), 2u);
 }
 
+// ── Write failures: the partial record is cut off and the writer keeps working ──
+
+TEST_F(WalTest, FailedWriteIsRolledBackAndWriterStaysUsable) {
+    WalWriter w(path.string(), 1);
+    w.Append(WalRecordType::Remove, 1, nullptr);
+    const auto sizeAfterFirst = fs::file_size(path);
+
+    // Fail at every possible point inside the record, including 0 bytes written.
+    const Vector v(2, {1.0f, 2.0f});
+    for (std::size_t written = 0; written < 30; ++written) {
+        w.FailNextWriteAfter(written);
+        EXPECT_THROW(w.Append(WalRecordType::Add, 2, &v), std::runtime_error) << written;
+        EXPECT_FALSE(w.IsBroken()) << written;
+        EXPECT_EQ(fs::file_size(path), sizeAfterFirst) << "partial record left after " << written;
+    }
+
+    // Still usable, and the failed attempts didn't use up LSNs.
+    EXPECT_EQ(w.Append(WalRecordType::Add, 2, &v), 2u);
+
+    const auto records = ReadAll();
+    ASSERT_EQ(records.size(), 2u);
+    EXPECT_EQ(records[0].id, 1u);
+    EXPECT_EQ(records[1].id, 2u);
+    EXPECT_EQ(records[1].lsn, 2u);
+}
+
+TEST_F(WalTest, RollBackWorksOnAFreshLog) {
+    WalWriter w(path.string(), 1);
+    w.FailNextWriteAfter(10);
+    EXPECT_THROW(w.Append(WalRecordType::Remove, 1, nullptr), std::runtime_error);
+    EXPECT_EQ(fs::file_size(path), 0u);
+
+    w.Append(WalRecordType::Remove, 1, nullptr);
+    EXPECT_EQ(ReadAll().size(), 1u);
+}
+
+TEST_F(WalTest, RollBackKeepsRecordsFromBeforeReopen) {
+    { WalWriter w(path.string(), 1); w.Append(WalRecordType::Remove, 1, nullptr); }
+
+    WalWriter w(path.string(), 2);          // m_size starts at the existing file size
+    w.FailNextWriteAfter(5);
+    EXPECT_THROW(w.Append(WalRecordType::Remove, 2, nullptr), std::runtime_error);
+    w.Append(WalRecordType::Remove, 3, nullptr);
+
+    const auto records = ReadAll();
+    ASSERT_EQ(records.size(), 2u);
+    EXPECT_EQ(records[0].id, 1u);
+    EXPECT_EQ(records[1].id, 3u);
+}
+
 // ── Format bugs: the CRC matches, so the reader throws ──────────────────────
 
 TEST_F(WalTest, UnknownTypeWithValidCrcThrows) {

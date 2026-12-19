@@ -36,18 +36,31 @@ namespace vortex::storage {
         WalWriter(const std::string& path, std::uint64_t nextLsn);
 
         // Writes the record, syncs it to disk, and returns its LSN.
-        // After any failure the writer refuses further writes: the file may end
-        // with a partial record, and a record appended after it could never be read.
+        //
+        // If writing fails (e.g. disk full), the partial record is cut off again and
+        // the writer stays usable: the call simply had no effect, and the LSN is not used up.
+        // The writer becomes broken, refusing every later Append, only if that cleanup
+        // fails or the sync fails: then the file's contents can't be trusted, and a
+        // record appended after them might never be read. Reopening (with recovery) fixes it.
         std::uint64_t Append(WalRecordType type, std::uint64_t id,
                              const vortex::core::Vector* vector);
 
         std::uint64_t NextLsn() const { return m_nextLsn; }
+        bool IsBroken() const { return m_broken; }
+
+        // Test hook: the next Append writes only the first `bytes` bytes of its
+        // record and then fails, like a disk that filled up mid-write.
+        void FailNextWriteAfter(std::size_t bytes) { m_failAfterBytes = bytes; }
 
     private:
+        void RollBack();    // cut the file back to m_size and reopen it
+
         std::string   m_path;
         std::ofstream m_file;
         std::uint64_t m_nextLsn {};
+        std::uint64_t m_size    {};     // file size = end of the last good record
         bool          m_broken  {false};
+        std::optional<std::size_t> m_failAfterBytes;
     };
 
     class WalReader {

@@ -3,6 +3,8 @@
 #include <vortex/storage/vector_serializer.hpp>
 #include <vortex/storage/crc32.hpp>
 #include <vortex/storage/file_sync.hpp>
+#include <vortex/storage/fail_point.hpp>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -35,6 +37,23 @@ namespace vortex::storage {
         m_file.open(m_path, std::ios::binary | std::ios::app);
         if (!m_file)
             throw std::runtime_error("WalWriter: cannot open log file");
+
+        m_size = fs::file_size(m_path);
+    }
+
+    void WalWriter::RollBack()
+    {
+        try {
+            m_file.close();                                 // Windows: no resizing an open file
+            m_file.clear();                                 // reset the stream's error flags
+            std::filesystem::resize_file(m_path, m_size);   // drop the partial record
+            m_file.open(m_path, std::ios::binary | std::ios::app);
+            if (!m_file)
+                throw std::runtime_error("WalWriter: cannot reopen log file");
+        }
+        catch (...) {
+            m_broken = true;    // the partial record may still be there
+        }
     }
 
     std::uint64_t WalWriter::Append(WalRecordType type, std::uint64_t id,
@@ -61,25 +80,60 @@ namespace vortex::storage {
         if (bytes.size() > kMaxRecordBytes)
             throw std::length_error("WalWriter: record too large");
 
-        const auto length = static_cast<std::uint32_t>(bytes.size());
-        const std::uint32_t crc = Crc32(bytes.data(), bytes.size());
+        // The whole record in one buffer: [length][crc][payload].
+        std::ostringstream framed(std::ios::binary);
+        io::writePod(framed, static_cast<std::uint32_t>(bytes.size()));
+        io::writePod(framed, Crc32(bytes.data(), bytes.size()));
+        io::writeArray(framed, bytes.data(), bytes.size());
+        const std::string record = framed.str();
 
+        // Write. On failure the file may end with part of this record: cut it off.
         try {
-            io::writePod(m_file, length);
-            io::writePod(m_file, crc);
-            io::writeArray(m_file, bytes.data(), bytes.size());
+            if (m_failAfterBytes) {
+                const std::size_t n = std::min(*m_failAfterBytes, record.size());
+                m_failAfterBytes.reset();
+                io::writeArray(m_file, record.data(), n);
+                m_file.flush();
+                throw std::runtime_error("WalWriter: injected write failure");
+            }
+
+            // Written in two halves only so a test can crash in the middle of a record.
+            const std::size_t half = record.size() / 2;
+            io::writeArray(m_file, record.data(), half);
+            m_file.flush();
+            FailPoint("wal.mid_record");
+            io::writeArray(m_file, record.data() + half, record.size() - half);
 
             m_file.flush();                 // ofstream buffer → OS
             if (!m_file)
                 throw std::runtime_error("WalWriter: write failed");
-            SyncFile(m_path);               // OS cache → disk
+        }
+        catch (const InjectedCrash&) {
+            throw;                          // a crash runs no cleanup
         }
         catch (...) {
-            m_broken = true;                // the file may now end with a partial record
+            RollBack();                     // sets m_broken only if the cleanup fails
             throw;
         }
 
+        // Sync. If this fails, we can't know what reached the disk, and the OS may
+        // have dropped the cached bytes (PostgreSQL learned this the hard way).
+        // Don't try to be clever: stop accepting writes.
+        try {
+            FailPoint("wal.before_sync");
+            SyncFile(m_path);               // OS cache → disk
+        }
+        catch (const InjectedCrash&) {
+            throw;
+        }
+        catch (...) {
+            m_broken = true;
+            throw;
+        }
+        FailPoint("wal.after_sync");        // on disk, but the caller hasn't heard yet
+
         // Only now is the change "logged".
+        m_size += record.size();
         return m_nextLsn++;                 // returns the old value, then increments
     }
 

@@ -15,11 +15,15 @@ add_executable(vortexdb_tests
     core/brute_force_index_test.cpp
     core/hnsw_node_test.cpp
     core/hnsw_index_test.cpp
+    core/filter_test.cpp
+    core/filtered_search_test.cpp
     storage/binary_io_test.cpp
     storage/vector_serializer_test.cpp
     storage/collection_storage_test.cpp
     storage/crc32_test.cpp
     storage/wal_test.cpp
+    storage/durable_collection_test.cpp
+    storage/crash_test.cpp
 )
 
 target_link_libraries(vortexdb_tests
