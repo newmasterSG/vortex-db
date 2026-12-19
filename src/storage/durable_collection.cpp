@@ -4,6 +4,8 @@
 #include <vortex/storage/fail_point.hpp>
 #include <limits>
 #include <stdexcept>
+#include <string>
+#include <variant>
 
 namespace vortex::storage {
     namespace {
@@ -28,7 +30,65 @@ namespace vortex::storage {
         , m_lastLsn(lastLsn)
         , m_checkpointLsn(checkpointLsn)
         , m_options(options)
-    {}
+    {
+        RecountMemory();
+    }
+
+    std::uint64_t DurableCollection::EstimateSlotBytes(const core::Vector& v,
+                                                       const core::CollectionSchema& schema)
+    {
+        // Rough on purpose: it only has to be the right size, not exact to the byte.
+        constexpr std::uint64_t kMapEntry      = 48;   // one hash-map node (pointers, hash, padding)
+        constexpr std::uint64_t kSlotOverhead  = 8;    // tombstone flag + id -> slot entry share
+        constexpr std::uint64_t kHnswNodeFixed = 64;   // HnswNode with its layer vector
+
+        std::uint64_t bytes = sizeof(core::Vector) + kSlotOverhead + kMapEntry
+                            + v.m_values.size() * sizeof(float);
+
+        for (const auto& [key, value] : v.m_metadata) {
+            bytes += kMapEntry + sizeof(std::string) + key.size() + sizeof(core::Value);
+            if (const auto* s = std::get_if<std::string>(&value))
+                bytes += s->size();
+        }
+
+        // Most nodes live only on layer 0, which holds up to 2 * M links of 4 bytes.
+        if (schema.indexType == index::IndexType::Hnsw)
+            bytes += kHnswNodeFixed + 2 * schema.hnsw.M * sizeof(std::uint32_t);
+
+        return bytes;
+    }
+
+    void DurableCollection::RecountMemory()
+    {
+        const auto& schema = m_collection.GetSchema();
+        std::uint64_t total = 0;
+        for (const core::Vector& v : m_collection.GetVectors())
+            total += EstimateSlotBytes(v, schema);
+        m_memoryBytes = total;
+    }
+
+    void DurableCollection::CheckMemory(const core::Vector& v)
+    {
+        const std::uint64_t limit = m_options.maxMemoryBytes;
+        if (limit == 0)
+            return;
+
+        const std::uint64_t need = EstimateSlotBytes(v, m_collection.GetSchema());
+        if (m_memoryBytes + need <= limit)
+            return;
+
+        // Tombstones still use memory: drop them before saying no. Not logged,
+        // like any compaction: the same ids and values remain.
+        if (m_collection.DeletedCount() > 0) {
+            m_collection.Compact();
+            RecountMemory();
+            if (m_memoryBytes + need <= limit)
+                return;
+        }
+
+        throw std::length_error("Collection memory limit reached: " + std::to_string(m_memoryBytes) +
+                                " + " + std::to_string(need) + " bytes > " + std::to_string(limit));
+    }
 
     DurableCollection DurableCollection::Create(const std::filesystem::path& dir,
                                                 core::CollectionSchema schema,
@@ -42,7 +102,8 @@ namespace vortex::storage {
         core::Collection collection(std::move(schema));
         CollectionStorage::Save(collection, snapshotPath.string(), 0);
 
-        auto wal = std::make_unique<WalWriter>((dir / "wal.log").string(), 1);
+        auto wal = std::make_unique<WalWriter>((dir / "wal.log").string(), 1,
+                                               options.sync == SyncMode::Always);
         return DurableCollection(dir, std::move(collection), std::move(wal), 0, 0, options);
     }
 
@@ -75,7 +136,8 @@ namespace vortex::storage {
             std::filesystem::resize_file(walPath, validEnd);
 
         // Open the log for new changes, continuing the LSN sequence.
-        auto wal = std::make_unique<WalWriter>(walPath.string(), lastLsn + 1);
+        auto wal = std::make_unique<WalWriter>(walPath.string(), lastLsn + 1,
+                                               options.sync == SyncMode::Always);
 
         return DurableCollection(dir, std::move(snapshot.collection), std::move(wal),
                                  lastLsn, checkpointLsn, options);
@@ -93,12 +155,15 @@ namespace vortex::storage {
         ValidateNewVector(v);
         if (m_collection.Contains(v.m_Id))
             throw std::invalid_argument("Vector ID already exists");
+        CheckMemory(v);
 
         // Log: after this returns, the change survives a crash.
         m_lastLsn = Wal().Append(WalRecordType::Add, v.m_Id, &v);
 
         // Apply to memory.
+        const std::uint64_t bytes = EstimateSlotBytes(v, m_collection.GetSchema());
         m_collection.AddVector(std::move(v));
+        m_memoryBytes += bytes;
 
         AutoMaintain();
     }
@@ -106,8 +171,11 @@ namespace vortex::storage {
     void DurableCollection::Upsert(core::Vector v)
     {
         ValidateNewVector(v);
+        CheckMemory(v);
         m_lastLsn = Wal().Append(WalRecordType::Upsert, v.m_Id, &v);
+        const std::uint64_t bytes = EstimateSlotBytes(v, m_collection.GetSchema());
         m_collection.Upsert(std::move(v));   // replacing leaves a tombstone, like a remove
+        m_memoryBytes += bytes;              // always a new slot; the old one stays until compaction
         AutoMaintain();
     }
 
@@ -138,6 +206,7 @@ namespace vortex::storage {
 
             if (compactDue) {
                 m_collection.Compact();     // not logged: the same ids and values remain
+                RecountMemory();
                 FailPoint("maintain.after_compact");
             }
             if (compactDue || checkpointDue)
@@ -191,11 +260,13 @@ namespace vortex::storage {
             throw;
         }
         catch (...) {
-            m_wal = std::make_unique<WalWriter>(walPath.string(), m_lastLsn + 1);
+            m_wal = std::make_unique<WalWriter>(walPath.string(), m_lastLsn + 1,
+                                                m_options.sync == SyncMode::Always);
             throw;
         }
 
         // Reopen. If this throws, m_wal stays null and writes report it (see Wal()).
-        m_wal = std::make_unique<WalWriter>(walPath.string(), m_lastLsn + 1);
+        m_wal = std::make_unique<WalWriter>(walPath.string(), m_lastLsn + 1,
+                                            m_options.sync == SyncMode::Always);
     }
 }

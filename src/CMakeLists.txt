@@ -14,6 +14,8 @@ add_library(vortex_core
     storage/crc32.cpp
     storage/durable_collection.cpp
     storage/fail_point.cpp
+    storage/file_lock.cpp
+    storage/database.cpp
 )
 
 add_library(vortex::core ALIAS vortex_core)

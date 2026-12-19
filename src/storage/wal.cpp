@@ -24,9 +24,10 @@ namespace vortex::storage {
         }
     }
 
-    WalWriter::WalWriter(const std::string& path, std::uint64_t nextLsn)
+    WalWriter::WalWriter(const std::string& path, std::uint64_t nextLsn, bool syncEachAppend)
         : m_path(path)
         , m_nextLsn(nextLsn)
+        , m_sync(syncEachAppend)
     {
         namespace fs = std::filesystem;
         // A folder or something else with this name: refuse.
@@ -121,7 +122,8 @@ namespace vortex::storage {
         // Don't try to be clever: stop accepting writes.
         try {
             FailPoint("wal.before_sync");
-            SyncFile(m_path);               // OS cache → disk
+            if (m_sync)
+                SyncFile(m_path);           // OS cache → disk
         }
         catch (const InjectedCrash&) {
             throw;
