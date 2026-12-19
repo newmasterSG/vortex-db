@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
+#include <atomic>
 #include <cstdint>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -66,9 +68,9 @@ TEST_F(DatabaseTest, CreateCollectionMakesItsFolder) {
 TEST_F(DatabaseTest, DataSurvivesCloseAndOpen) {
     {
         auto db = Database::Open(dir, Options());
-        auto& docs = db.CreateCollection("docs", Schema());
-        docs.AddVector(Vector(1, {1.0f, 0.0f}));
-        docs.AddVector(Vector(2, {0.0f, 1.0f}));
+        auto docs = db.CreateCollection("docs", Schema());
+        docs->AddVector(Vector(1, {1.0f, 0.0f}));
+        docs->AddVector(Vector(2, {0.0f, 1.0f}));
         db.Close();
     }
     auto db = Database::Open(dir, Options());
@@ -79,7 +81,7 @@ TEST_F(DatabaseTest, DataSurvivesCloseAndOpen) {
 TEST_F(DatabaseTest, DataSurvivesACrashWithoutClose) {
     {
         auto db = Database::Open(dir, Options());
-        db.CreateCollection("docs", Schema()).AddVector(Vector(1, {1.0f, 0.0f}));
+        db.CreateCollection("docs", Schema())->AddVector(Vector(1, {1.0f, 0.0f}));
     }   // no Close: the log is replayed on the next Open
     auto db = Database::Open(dir, Options());
     EXPECT_EQ(db.GetCollection("docs")->Get().Count(), 1u);
@@ -88,8 +90,8 @@ TEST_F(DatabaseTest, DataSurvivesACrashWithoutClose) {
 TEST_F(DatabaseTest, CollectionsWithDifferentSchemasStaySeparate) {
     {
         auto db = Database::Open(dir, Options());
-        db.CreateCollection("small", Schema(2)).AddVector(Vector(1, {1.0f, 0.0f}));
-        db.CreateCollection("big", Schema(4, IndexType::Hnsw)).AddVector(Vector(1, {1, 2, 3, 4}));
+        db.CreateCollection("small", Schema(2))->AddVector(Vector(1, {1.0f, 0.0f}));
+        db.CreateCollection("big", Schema(4, IndexType::Hnsw))->AddVector(Vector(1, {1, 2, 3, 4}));
     }
     auto db = Database::Open(dir, Options());
     EXPECT_EQ(db.GetCollection("small")->Get().GetDimension(), 2u);
@@ -111,10 +113,10 @@ TEST_F(DatabaseTest, ListIsSortedAndSurvivesReopen) {
 
 TEST_F(DatabaseTest, ReferenceStaysValidWhenMoreCollectionsAreAdded) {
     auto db = Database::Open(dir, Options());
-    auto& first = db.CreateCollection("first", Schema());
+    auto first = db.CreateCollection("first", Schema());
     for (int i = 0; i < 20; ++i)
         db.CreateCollection("c" + std::to_string(i), Schema());
-    first.AddVector(Vector(1, {1.0f, 0.0f}));      // must not crash
+    first->AddVector(Vector(1, {1.0f, 0.0f}));      // must not crash
     EXPECT_EQ(db.GetCollection("first")->Get().Count(), 1u);
 }
 
@@ -122,7 +124,7 @@ TEST_F(DatabaseTest, ReferenceStaysValidWhenMoreCollectionsAreAdded) {
 
 TEST_F(DatabaseTest, CreatingAnExistingNameThrows) {
     auto db = Database::Open(dir, Options());
-    db.CreateCollection("docs", Schema()).AddVector(Vector(1, {1.0f, 0.0f}));
+    db.CreateCollection("docs", Schema())->AddVector(Vector(1, {1.0f, 0.0f}));
     EXPECT_THROW(db.CreateCollection("docs", Schema()), std::invalid_argument);
     EXPECT_EQ(db.GetCollection("docs")->Get().Count(), 1u);   // untouched
 }
@@ -169,7 +171,7 @@ TEST_F(DatabaseTest, UseAfterCloseThrows) {
 TEST_F(DatabaseTest, DropRemovesItForGood) {
     {
         auto db = Database::Open(dir, Options());
-        db.CreateCollection("docs", Schema()).AddVector(Vector(1, {1.0f, 0.0f}));
+        db.CreateCollection("docs", Schema())->AddVector(Vector(1, {1.0f, 0.0f}));
         db.CreateCollection("keep", Schema());
         db.DropCollection("docs");
         EXPECT_EQ(db.GetCollection("docs"), nullptr);
@@ -181,11 +183,11 @@ TEST_F(DatabaseTest, DropRemovesItForGood) {
 
 TEST_F(DatabaseTest, DroppedNameCanBeCreatedAgainEmpty) {
     auto db = Database::Open(dir, Options());
-    db.CreateCollection("docs", Schema()).AddVector(Vector(1, {1.0f, 0.0f}));
+    db.CreateCollection("docs", Schema())->AddVector(Vector(1, {1.0f, 0.0f}));
     db.DropCollection("docs");
-    auto& again = db.CreateCollection("docs", Schema(3));
-    EXPECT_EQ(again.Get().Count(), 0u);
-    EXPECT_EQ(again.Get().GetDimension(), 3u);
+    auto again = db.CreateCollection("docs", Schema(3));
+    EXPECT_EQ(again->Get().Count(), 0u);
+    EXPECT_EQ(again->Get().GetDimension(), 3u);
 }
 
 // ── Lock ────────────────────────────────────────────────────────────────────
@@ -266,7 +268,7 @@ TEST_F(DatabaseTest, CrashAfterCreateRenameKeepsTheCollection) {
 TEST_F(DatabaseTest, CrashAfterDropRenameFinishesTheDrop) {
     {
         auto db = Database::Open(dir, Options());
-        db.CreateCollection("docs", Schema()).AddVector(Vector(1, {1.0f, 0.0f}));
+        db.CreateCollection("docs", Schema())->AddVector(Vector(1, {1.0f, 0.0f}));
         ArmFailPoint("database.drop_after_rename");
         EXPECT_THROW(db.DropCollection("docs"), InjectedCrash);
     }
@@ -292,10 +294,10 @@ TEST_F(DatabaseTest, ConfigFileSetsOptions) {
     EXPECT_EQ(db.GetOptions().durable.sync, SyncMode::Never);
 
     // And collections really use them: the 2nd change triggers a checkpoint.
-    auto& docs = db.CreateCollection("docs", Schema());
-    docs.AddVector(Vector(1, {1.0f, 0.0f}));
+    auto docs = db.CreateCollection("docs", Schema());
+    docs->AddVector(Vector(1, {1.0f, 0.0f}));
     EXPECT_GT(fs::file_size(dir / "collections" / "docs" / "wal.log"), 0u);
-    docs.AddVector(Vector(2, {0.0f, 1.0f}));
+    docs->AddVector(Vector(2, {0.0f, 1.0f}));
     EXPECT_EQ(fs::file_size(dir / "collections" / "docs" / "wal.log"), 0u);
 }
 
@@ -360,7 +362,7 @@ TEST_F(DatabaseTest, SpecTakesUnsetFieldsFromDefaults) {
     o.defaults.hnsw.M    = 8;
     auto db = Database::Open(dir, o);
 
-    const auto& plain = db.CreateCollection("plain", CollectionSpec{.dimension = 3}).Get().GetSchema();
+    const auto& plain = db.CreateCollection("plain", CollectionSpec{.dimension = 3})->Get().GetSchema();
     EXPECT_EQ(plain.name, "plain");
     EXPECT_EQ(plain.dimension, 3u);
     EXPECT_EQ(plain.metric, MetricType::Euclidean);
@@ -369,7 +371,7 @@ TEST_F(DatabaseTest, SpecTakesUnsetFieldsFromDefaults) {
 
     // A field that is set wins, even if it equals the built-in default.
     const auto& chosen = db.CreateCollection("chosen", CollectionSpec{
-        .dimension = 3, .metric = MetricType::Cosine, .indexType = IndexType::Hnsw, .hnswM = 16}).Get().GetSchema();
+        .dimension = 3, .metric = MetricType::Cosine, .indexType = IndexType::Hnsw, .hnswM = 16})->Get().GetSchema();
     EXPECT_EQ(chosen.metric, MetricType::Cosine);
     EXPECT_EQ(chosen.indexType, IndexType::Hnsw);
     EXPECT_EQ(chosen.hnsw.M, 16u);
@@ -392,7 +394,7 @@ TEST_F(DatabaseTest, FullSchemaIsUsedAsGivenButGetsTheName) {
     o.defaults.metric = MetricType::Euclidean;
     auto db = Database::Open(dir, o);
     CollectionSchema schema{.name = "ignored", .dimension = 2, .metric = MetricType::Cosine};
-    const auto& s = db.CreateCollection("docs", schema).Get().GetSchema();
+    const auto& s = db.CreateCollection("docs", schema)->Get().GetSchema();
     EXPECT_EQ(s.name, "docs");
     EXPECT_EQ(s.metric, MetricType::Cosine);
 }
@@ -401,10 +403,10 @@ TEST_F(DatabaseTest, MemoryLimitAppliesToEveryCollection) {
     DatabaseOptions o = Options();
     o.durable.maxMemoryBytes = 5 * DurableCollection::EstimateSlotBytes(Vector(1, {0.0f, 0.0f}), Schema());
     auto db = Database::Open(dir, o);
-    auto& docs = db.CreateCollection("docs", Schema());
+    auto docs = db.CreateCollection("docs", Schema());
     for (std::uint64_t id = 1; id <= 5; ++id)
-        docs.AddVector(Vector(id, {1.0f, static_cast<float>(id)}));
-    EXPECT_THROW(docs.AddVector(Vector(6, {1.0f, 6.0f})), std::length_error);
+        docs->AddVector(Vector(id, {1.0f, static_cast<float>(id)}));
+    EXPECT_THROW(docs->AddVector(Vector(6, {1.0f, 6.0f})), std::length_error);
 }
 
 TEST_F(DatabaseTest, NoSyncModeStillSurvivesAProcessCrash) {
@@ -412,10 +414,70 @@ TEST_F(DatabaseTest, NoSyncModeStillSurvivesAProcessCrash) {
     o.durable.sync = SyncMode::Never;
     {
         auto db = Database::Open(dir, o);
-        auto& docs = db.CreateCollection("docs", Schema());
+        auto docs = db.CreateCollection("docs", Schema());
         for (std::uint64_t id = 1; id <= 50; ++id)
-            docs.AddVector(Vector(id, {1.0f, static_cast<float>(id)}));
+            docs->AddVector(Vector(id, {1.0f, static_cast<float>(id)}));
     }   // crash: the OS still writes the cached bytes, so a process crash loses nothing
     auto db = Database::Open(dir, o);
     EXPECT_EQ(db.GetCollection("docs")->Get().Count(), 50u);
+}
+
+// ── Threads ─────────────────────────────────────────────────────────────────
+
+TEST_F(DatabaseTest, DropRefusedWhileSomeoneHoldsTheCollection) {
+    auto db = Database::Open(dir, Options());
+    auto held = db.CreateCollection("docs", Schema());
+    held->AddVector(Vector(1, {1.0f, 0.0f}));
+
+    EXPECT_THROW(db.DropCollection("docs"), std::runtime_error);
+    EXPECT_NE(db.GetCollection("docs"), nullptr);           // still there, untouched
+    EXPECT_EQ(held->Get().Count(), 1u);
+
+    held.reset();                                           // let go
+    EXPECT_NO_THROW(db.DropCollection("docs"));
+    EXPECT_EQ(db.GetCollection("docs"), nullptr);
+}
+
+TEST_F(DatabaseTest, HeldCollectionOutlivesClose) {
+    auto db = Database::Open(dir, Options());
+    auto held = db.CreateCollection("docs", Schema());
+    db.Close();
+    EXPECT_NO_THROW(held->Search(Vector(0, {1.0f, 0.0f}), 1));   // object still alive
+}
+
+TEST_F(DatabaseTest, ManyThreadsCreateLookUpListAndDrop) {
+    DatabaseOptions o = Options();
+    o.durable.sync = SyncMode::Never;                       // speed: this tests locking, not disks
+    auto db = Database::Open(dir, o);
+
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 6;
+    std::vector<std::thread> threads;
+    std::atomic<int> failures {0};
+
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            try {
+                for (int i = 0; i < kPerThread; ++i) {
+                    const std::string name = "t" + std::to_string(t) + "_" + std::to_string(i);
+                    db.CreateCollection(name, Schema())->AddVector(Vector(1, {1.0f, 0.0f}));
+                    if (!db.GetCollection(name)) ++failures;
+                    db.ListCollections();
+                    if (i % 2 == 1)
+                        db.DropCollection(name);            // nobody else holds it
+                }
+            }
+            catch (...) { ++failures; }
+        });
+    }
+    for (auto& th : threads) th.join();
+
+    EXPECT_EQ(failures.load(), 0);
+    EXPECT_EQ(db.ListCollections().size(), static_cast<std::size_t>(kThreads * kPerThread / 2));
+
+    // Every surviving collection is complete after a reopen.
+    db.Close();
+    auto again = Database::Open(dir, o);
+    for (const auto& name : again.ListCollections())
+        EXPECT_EQ(again.GetCollection(name)->Get().Count(), 1u) << name;
 }

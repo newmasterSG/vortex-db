@@ -1,5 +1,6 @@
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <string>
 #include <variant>
@@ -43,10 +44,10 @@ int main()
     Database db = Database::Open(dir);
 
     // ── A small collection with metadata ────────────────────────────────────
-    DurableCollection* articles = db.GetCollection("articles");
+    std::shared_ptr<DurableCollection> articles = db.GetCollection("articles");
     if (articles == nullptr) {
         std::cout << "Creating collection 'articles'\n";
-        articles = &db.CreateCollection("articles", CollectionSpec{.dimension = 3});
+        articles = db.CreateCollection("articles", CollectionSpec{.dimension = 3});
 
         articles->AddVector(Vector(1, {1.0f, 2.0f, 3.0f}, {{"title", std::string("intro")},   {"year", std::int64_t{2019}}}));
         articles->AddVector(Vector(2, {1.1f, 2.1f, 2.9f}, {{"title", std::string("update")},  {"year", std::int64_t{2023}}}));
@@ -76,13 +77,15 @@ int main()
         return values;
     };
 
-    DurableCollection* hnsw  = db.GetCollection("random_hnsw");
-    DurableCollection* exact = db.GetCollection("random_exact");
+    std::shared_ptr<DurableCollection> hnsw  = db.GetCollection("random_hnsw");
+    std::shared_ptr<DurableCollection> exact = db.GetCollection("random_exact");
     if (hnsw == nullptr || exact == nullptr) {
-        if (hnsw)  db.DropCollection("random_hnsw");     // half made by an interrupted run
-        if (exact) db.DropCollection("random_exact");
-        hnsw  = &db.CreateCollection("random_hnsw",  CollectionSpec{.dimension = dimension});
-        exact = &db.CreateCollection("random_exact", CollectionSpec{.dimension = dimension,
+        // Half made by an interrupted run. Let go of the pointer first:
+        // a collection someone still holds can't be dropped.
+        if (hnsw)  { hnsw.reset();  db.DropCollection("random_hnsw"); }
+        if (exact) { exact.reset(); db.DropCollection("random_exact"); }
+        hnsw  = db.CreateCollection("random_hnsw",  CollectionSpec{.dimension = dimension});
+        exact = db.CreateCollection("random_exact", CollectionSpec{.dimension = dimension,
                                                                     .indexType = IndexType::BruteForce});
         for (std::uint64_t id = 1; id <= count; ++id) {
             Vector v(id, randomValues());

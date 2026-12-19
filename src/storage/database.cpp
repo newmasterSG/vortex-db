@@ -9,7 +9,9 @@
 #include <stdexcept>
 #include <string_view>
 #include <utility>
-
+#include <shared_mutex>
+#include <mutex>
+#include <thread>
 namespace vortex::storage {
     namespace fs = std::filesystem;
 
@@ -166,7 +168,7 @@ namespace vortex::storage {
     // ── Database ────────────────────────────────────────────────────────────
 
     Database::Database(FileLock lock, fs::path dir, DatabaseOptions options,
-                       std::map<std::string, std::unique_ptr<DurableCollection>> collections)
+                       std::map<std::string, std::shared_ptr<DurableCollection>> collections)
         : m_lock(std::move(lock))
         , m_dir(std::move(dir))
         , m_options(options)
@@ -194,7 +196,7 @@ namespace vortex::storage {
         }
 
         // Every remaining folder is a collection.
-        std::map<std::string, std::unique_ptr<DurableCollection>> collections;
+        std::map<std::string, std::shared_ptr<DurableCollection>> collections;
         for (const auto& entry : fs::directory_iterator(collectionsDir)) {
             if (!entry.is_directory())
                 continue;                               // stray files are none of our business
@@ -202,7 +204,7 @@ namespace vortex::storage {
 
             try {
                 ValidateCollectionName(name);
-                collections.emplace(name, std::make_unique<DurableCollection>(
+                collections.emplace(name, std::make_shared<DurableCollection>(
                     DurableCollection::Open(entry.path(), options.durable)));
             }
             catch (const InjectedCrash&) {
@@ -220,18 +222,26 @@ namespace vortex::storage {
 
     void Database::EnsureOpen() const
     {
+        // Caller holds m_catalogMutex or m_mapMutex: m_closed only changes under both.
         if (m_closed)
             throw std::logic_error("Database is closed");
     }
 
-    DurableCollection& Database::CreateCollection(const std::string& name, const CollectionSpec& spec)
+    std::shared_ptr<DurableCollection> Database::CreateCollection(const std::string& name, const CollectionSpec& spec)
     {
-        EnsureOpen();
+        // No lock here: m_options never changes after Open, and the overload
+        // below takes the locks. Locking here too would deadlock (not recursive).
         return CreateCollection(name, ResolveSchema(name, spec, m_options.defaults));
     }
 
-    DurableCollection& Database::CreateCollection(const std::string& name, core::CollectionSchema schema)
+    std::shared_ptr<DurableCollection> Database::CreateCollection(const std::string& name, core::CollectionSchema schema)
     {
+        // One create / drop / close at a time. Lookups (map lock) are NOT blocked
+        // by this: the slow file work below runs without the map lock.
+        std::lock_guard catalog(*m_catalogMutex);
+
+        // Holding the catalog mutex, reading the map needs no map lock:
+        // only catalog holders change it.
         EnsureOpen();
         ValidateCollectionName(name);
         schema.name = name;                             // the folder name is the collection's name
@@ -257,33 +267,42 @@ namespace vortex::storage {
         fs::rename(tempDir, finalDir);
         FailPoint("database.create_after_rename");
 
-        // Open it for use.
-        auto collection = std::make_unique<DurableCollection>(
+        // Open it for use. Only the insert needs the map lock, and only for an instant.
+        auto collection = std::make_shared<DurableCollection>(
             DurableCollection::Open(finalDir, m_options.durable));
-        DurableCollection& ref = *collection;
-        m_collections.emplace(name, std::move(collection));
-        return ref;
+        {
+            std::unique_lock map(*m_mapMutex);
+            m_collections.emplace(name, collection);    // a copy: the map is one owner...
+        }
+        return collection;                              // ...the caller is another
     }
 
-    DurableCollection* Database::GetCollection(const std::string& name)
+    std::shared_ptr<DurableCollection> Database::GetCollection(const std::string& name)
     {
+        std::shared_lock map(*m_mapMutex);              // many lookups at once
         EnsureOpen();
         const auto it = m_collections.find(name);
-        return it == m_collections.end() ? nullptr : it->second.get();
+        // A copy of the shared_ptr: the caller becomes an owner, so a drop by
+        // another thread can't delete the collection while the caller uses it.
+        return it == m_collections.end() ? nullptr : it->second;
     }
 
     void Database::DropCollection(const std::string& name)
     {
+        std::lock_guard catalog(*m_catalogMutex);
         EnsureOpen();
-        const auto it = m_collections.find(name);
-        if (it == m_collections.end())
-            throw std::invalid_argument("Collection '" + name + "' does not exist");
 
         const auto dir        = CollectionsDir() / name;
         const auto droppedDir = CollectionsDir() / (std::string(kDroppedPrefix) + name);
-
-        //  Close it: its files must be closed before the folder can be renamed.
-        m_collections.erase(it);
+        {
+            std::unique_lock map(*m_mapMutex);
+            const auto it = m_collections.find(name);
+            if (it == m_collections.end())
+                throw std::invalid_argument("Collection '" + name + "' does not exist");
+            if (it->second.use_count() > 1)
+                throw std::runtime_error("Collection '" + name + "' is in use; release it before dropping");
+            m_collections.erase(it);                    // last owner: files are closed here
+        }
 
         // One rename: from this moment the collection is gone.
         try {
@@ -295,8 +314,10 @@ namespace vortex::storage {
         }
         catch (...) {
             // Still in place: open it again, so the database stays as it was.
-            m_collections.emplace(name, std::make_unique<DurableCollection>(
-                DurableCollection::Open(dir, m_options.durable)));
+            auto reopened = std::make_shared<DurableCollection>(
+                DurableCollection::Open(dir, m_options.durable));
+            std::unique_lock map(*m_mapMutex);
+            m_collections.emplace(name, std::move(reopened));
             throw;
         }
         FailPoint("database.drop_after_rename");
@@ -308,6 +329,7 @@ namespace vortex::storage {
 
     std::vector<std::string> Database::ListCollections() const
     {
+        std::shared_lock map(*m_mapMutex);
         EnsureOpen();
         std::vector<std::string> names;
         names.reserve(m_collections.size());
@@ -316,20 +338,39 @@ namespace vortex::storage {
         return names;
     }
 
-    void Database::CheckpointAll()
+    void Database::CheckpointAllLocked()
     {
-        EnsureOpen();
+        // Caller holds m_catalogMutex: nobody can change the map, so it can be read
+        // without the map lock, and lookups go on while snapshots are written.
         for (auto& [name, collection] : m_collections)
             collection->Checkpoint();
     }
 
+    void Database::CheckpointAll()
+    {
+        std::lock_guard catalog(*m_catalogMutex);
+        EnsureOpen();
+        CheckpointAllLocked();
+    }
+
     void Database::Close()
     {
+        std::lock_guard catalog(*m_catalogMutex);       // no create / drop while closing
         if (m_closed)
             return;
-        CheckpointAll();                                // next Open has nothing to replay
-        m_collections.clear();                          // close every file...
+
+        // If this throws, nothing has changed yet: the database stays open.
+        CheckpointAllLocked();                          // next Open has nothing to replay
+
+        // From here on, lookups see "closed". Move the collections out under the
+        // lock, destroy them after it: closing files is slow, lookups shouldn't wait.
+        std::map<std::string, std::shared_ptr<DurableCollection>> closing;
+        {
+            std::unique_lock map(*m_mapMutex);
+            m_closed = true;
+            closing.swap(m_collections);
+        }
+        closing.clear();                                // close every file...
         { FileLock released = std::move(m_lock); }      // ...then let others in
-        m_closed = true;
     }
 }
