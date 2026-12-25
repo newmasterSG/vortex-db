@@ -1,8 +1,13 @@
 #pragma once
 #include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <utility>
 #include <vortex/core/collection.hpp>
 #include <vortex/storage/wal.hpp>
-#include <memory>
 
 namespace vortex::storage {
 
@@ -36,6 +41,13 @@ namespace vortex::storage {
     // A Collection that survives crashes: every change is written to a log
     // (wal.log) before it's applied, and a full snapshot (snapshot.vdb) is
     // written from time to time. Both files live in one folder.
+    //
+    // Threads: every public method is safe to call from any thread.
+    //  - Readers (Search, Count, GetVector, Read, ...) run many at once.
+    //  - Writers (AddVector, Upsert, RemoveVector, Checkpoint, MaintainIfDue) run
+    //    one at a time. While a writer waits for the disk (logging, writing a
+    //    snapshot), readers keep going: they only wait while memory actually changes.
+    //  - A change becomes visible to readers only after it is safely logged.
     class DurableCollection {
         public:
             static DurableCollection Create(const std::filesystem::path& dir, core::CollectionSchema schema,
@@ -47,14 +59,56 @@ namespace vortex::storage {
             void RemoveVector(std::uint64_t id);
             std::vector<core::SearchResult> Search(const core::Vector& q, std::size_t topK,
                                                    const core::Filter& filter = core::Filter::All()) const;
-            const core::Collection& Get() const { return m_collection; }
+
+            // Safe readers. Each takes the lock and returns a COPY, so nothing the
+            // caller keeps can be changed or freed by another thread afterwards.
+            std::size_t                 Count() const;
+            bool                        Contains(std::uint64_t id) const;
+            std::optional<core::Vector> GetVector(std::uint64_t id) const;   // nullopt: unknown or deleted
+            core::CollectionSchema      GetSchema() const;
+            std::uint32_t               GetDimension() const;
+
+            // Runs f(const core::Collection&) under the read lock and returns its result
+            // by value, for anything the readers above don't cover:
+            //     auto deleted = d.Read([](const core::Collection& c) { return c.DeletedCount(); });
+            // Return values, not references or pointers into the collection: those
+            // would outlive the lock. (Returning a reference doesn't even compile,
+            // because `auto` makes a copy and a Collection can't be copied.)
+            template <typename F>
+            auto Read(F&& f) const
+            {
+                std::shared_lock data(*m_dataMutex);
+                EnsureOpen();
+                return std::forward<F>(f)(std::as_const(m_collection));
+            }
 
             // Full snapshot + empty the log. Also runs automatically (see DurableOptions).
             void Checkpoint();
 
+            // Closes the log and turns the collection off: every later call throws
+            // std::logic_error ("closed"), like a disposed object in C#. Waits for a
+            // running call to finish first. Doesn't checkpoint (call Checkpoint() first
+            // if you want that); nothing is lost, the log already holds every change.
+            // Used by Database when a collection is dropped or the database closes,
+            // so a shared_ptr someone still holds can't touch the files any more.
+            // Closing twice is fine.
+            void Close();
+            bool IsClosed() const;
+
+            // Compact and/or checkpoint if the rules in DurableOptions say so.
+            // Called by the database's background thread. Does nothing once closed.
+            void MaintainIfDue();
+
+            // Called (with this collection's lock held) when a write makes maintenance
+            // due. Set: the write only calls it, and someone else (the database's
+            // background thread) does the slow work later. Empty (the default, or
+            // after SetMaintenanceCallback({})): the write does the work itself.
+            // The callback must be fast and must not call back into this collection.
+            void SetMaintenanceCallback(std::function<void()> callback);
+
             // Estimated bytes this collection holds in memory, tombstones included
             // (they use memory until compaction). Compared with maxMemoryBytes.
-            std::uint64_t MemoryBytes() const { return m_memoryBytes; }
+            std::uint64_t MemoryBytes() const;
 
             // The estimate for one slot holding `v` in a collection with `schema`.
             static std::uint64_t EstimateSlotBytes(const core::Vector& v, const core::CollectionSchema& schema);
@@ -67,6 +121,45 @@ namespace vortex::storage {
             std::uint64_t                  m_checkpointLsn {};  // lastLsn of the snapshot on disk
             DurableOptions                 m_options;
             std::uint64_t                  m_memoryBytes {};
+            std::function<void()>          m_onMaintenanceDue;   // empty = maintain inline
+            bool                           m_closed {false};
+
+            // Two locks, always taken in this order: write, then data.
+            //
+            // m_writeMutex: one writer at a time, for the whole validate → log → apply
+            //   (two writers interleaving could both pass "id is new"). Readers never
+            //   take it, so a writer can wait for the disk while holding it.
+            //   Guards: m_wal, m_lastLsn, m_checkpointLsn, m_onMaintenanceDue.
+            //
+            // m_dataMutex: readers share it; a writer takes it exclusively only for
+            //   the short moment memory changes (apply, compact, close).
+            //   Guards: m_collection, m_memoryBytes, m_closed.
+            //
+            // Writers may READ m_collection with only m_writeMutex: nobody else can
+            // change it then, and reading alongside readers is safe.
+            //
+            // Behind unique_ptr so DurableCollection stays movable (Create/Open return
+            // it by value). Every public method locks ONCE; the private helpers below
+            // expect the locks to be held already, so they never lock again (not recursive).
+            std::unique_ptr<std::mutex>        m_writeMutex = std::make_unique<std::mutex>();
+            std::unique_ptr<std::shared_mutex> m_dataMutex  = std::make_unique<std::shared_mutex>();
+
+            // Throws std::logic_error once Close() has run. Caller holds either lock.
+            void EnsureOpen() const;
+
+            // After a write is logged and applied: hand maintenance to the callback,
+            // or do it right here if there is none.
+            void AfterWrite();
+
+            // Compaction: takes the data lock exclusively itself (caller holds write).
+            void CompactLocked();
+
+            // Do the rules in DurableOptions call for a compaction / a checkpoint now?
+            bool CompactDue() const;
+            bool CheckpointDue() const;
+
+            // Checkpoint() without taking a lock (the caller holds the write lock).
+            void CheckpointLocked();
 
             // Recomputes m_memoryBytes from every slot (after loading or compacting).
             void RecountMemory();
@@ -82,7 +175,8 @@ namespace vortex::storage {
             // Throws if the log is closed (a checkpoint failed halfway).
             WalWriter& Wal();
 
-            // After a change is logged and applied: compact and/or checkpoint if due.
+            // Compact and/or checkpoint if due. Never throws (except InjectedCrash):
+            // the change that led here has already succeeded.
             void AutoMaintain();
 
             DurableCollection(std::filesystem::path dir, core::Collection collection,

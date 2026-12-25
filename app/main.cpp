@@ -24,7 +24,7 @@ namespace {
         std::cout << '\n' << title << ":\n";
         for (const SearchResult& r : results) {
             std::cout << "  id " << r.id << "  score " << r.score;
-            if (const Vector* v = collection.Get().GetVector(r.id))
+            if (const auto v = collection.GetVector(r.id))      // a copy, or empty if deleted
                 for (const auto& [key, value] : v->m_metadata) {
                     std::cout << "  " << key << '=';
                     std::visit([](const auto& x) { std::cout << x; }, value);
@@ -58,7 +58,7 @@ int main()
     else {
         std::cout << "Found collection 'articles' from an earlier run\n";
     }
-    std::cout << "'articles': " << articles->Get().Count() << " vectors, about "
+    std::cout << "'articles': " << articles->Count() << " vectors, about "
               << articles->MemoryBytes() << " bytes in memory\n";
 
     const Vector query(0, {1.0f, 2.0f, 3.0f});

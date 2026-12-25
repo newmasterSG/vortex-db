@@ -80,8 +80,7 @@ namespace vortex::storage {
         // Tombstones still use memory: drop them before saying no. Not logged,
         // like any compaction: the same ids and values remain.
         if (m_collection.DeletedCount() > 0) {
-            m_collection.Compact();
-            RecountMemory();
+            CompactLocked();
             if (m_memoryBytes + need <= limit)
                 return;
         }
@@ -150,67 +149,148 @@ namespace vortex::storage {
         return *m_wal;
     }
 
+    void DurableCollection::EnsureOpen() const
+    {
+        if (m_closed)
+            throw std::logic_error("DurableCollection: closed (it was dropped, or its database was closed)");
+    }
+
+    // ── Writers ─────────────────────────────────────────────────────────────
+    //
+    // Every write has the same shape:
+    //   1. write lock         (one writer at a time; readers still running)
+    //   2. validate           (reads memory: safe, nobody else changes it)
+    //   3. log + sync         (slow, the disk: readers still running)
+    //   4. data lock          (readers wait, but only for this short step)
+    //      apply to memory
+    //   5. maintenance        (only if due)
+
     void DurableCollection::AddVector(core::Vector v)
     {
+        std::lock_guard write(*m_writeMutex);
+        EnsureOpen();
         ValidateNewVector(v);
         if (m_collection.Contains(v.m_Id))
             throw std::invalid_argument("Vector ID already exists");
         CheckMemory(v);
 
         // Log: after this returns, the change survives a crash.
-        m_lastLsn = Wal().Append(WalRecordType::Add, v.m_Id, &v);
+        const std::uint64_t lsn = Wal().Append(WalRecordType::Add, v.m_Id, &v);
 
-        // Apply to memory.
+        // Apply to memory. The estimate first: after std::move, v is empty.
         const std::uint64_t bytes = EstimateSlotBytes(v, m_collection.GetSchema());
-        m_collection.AddVector(std::move(v));
-        m_memoryBytes += bytes;
+        {
+            std::unique_lock data(*m_dataMutex);
+            m_collection.AddVector(std::move(v));
+            m_memoryBytes += bytes;
+            m_lastLsn = lsn;
+        }
 
-        AutoMaintain();
+        AfterWrite();
     }
 
     void DurableCollection::Upsert(core::Vector v)
     {
+        std::lock_guard write(*m_writeMutex);
+        EnsureOpen();
         ValidateNewVector(v);
         CheckMemory(v);
-        m_lastLsn = Wal().Append(WalRecordType::Upsert, v.m_Id, &v);
+
+        const std::uint64_t lsn   = Wal().Append(WalRecordType::Upsert, v.m_Id, &v);
         const std::uint64_t bytes = EstimateSlotBytes(v, m_collection.GetSchema());
-        m_collection.Upsert(std::move(v));   // replacing leaves a tombstone, like a remove
-        m_memoryBytes += bytes;              // always a new slot; the old one stays until compaction
-        AutoMaintain();
+        {
+            std::unique_lock data(*m_dataMutex);
+            m_collection.Upsert(std::move(v));   // replacing leaves a tombstone, like a remove
+            m_memoryBytes += bytes;              // always a new slot; the old one stays until compaction
+            m_lastLsn = lsn;
+        }
+
+        AfterWrite();
     }
 
     void DurableCollection::RemoveVector(std::uint64_t id)
     {
+        std::lock_guard write(*m_writeMutex);
+        EnsureOpen();
+
         // Nothing to remove: nothing to log.
         if (!m_collection.Contains(id))
             return;
 
-        m_lastLsn = Wal().Append(WalRecordType::Remove, id, nullptr);
-        m_collection.RemoveVector(id);
+        const std::uint64_t lsn = Wal().Append(WalRecordType::Remove, id, nullptr);
+        {
+            std::unique_lock data(*m_dataMutex);
+            m_collection.RemoveVector(id);
+            m_lastLsn = lsn;
+        }
+
+        AfterWrite();
+    }
+
+    void DurableCollection::AfterWrite()
+    {
+        if (!CompactDue() && !CheckpointDue())
+            return;                          // the usual case: nothing to do
+
+        if (m_onMaintenanceDue)
+            m_onMaintenanceDue();            // fast: just wakes the background thread
+        else
+            AutoMaintain();                  // used on its own: do the work right here
+    }
+
+    bool DurableCollection::CompactDue() const
+    {
+        const auto& c = m_collection;
+        const std::uint32_t percent = m_options.compactWhenDeletedPercent;
+        return percent > 0 && c.DeletedCount() > 0 &&
+               c.DeletedCount() * 100 > c.SlotCount() * percent;
+    }
+
+    bool DurableCollection::CheckpointDue() const
+    {
+        const std::uint64_t every = m_options.checkpointEveryChanges;
+        return every > 0 && m_lastLsn - m_checkpointLsn >= every;
+    }
+
+    void DurableCollection::CompactLocked()
+    {
+        // Compaction rebuilds memory (and the HNSW graph), so readers must wait.
+        std::unique_lock data(*m_dataMutex);
+        m_collection.Compact();     // not logged: the same ids and values remain
+        RecountMemory();
+    }
+
+    void DurableCollection::MaintainIfDue()
+    {
+        std::lock_guard write(*m_writeMutex);
+        if (m_closed)
+            return;                          // dropped meanwhile: nothing to maintain
         AutoMaintain();
+    }
+
+    void DurableCollection::SetMaintenanceCallback(std::function<void()> callback)
+    {
+        // Under the write lock: a write calls the callback while holding it, so once
+        // this returns, no write can still be calling the old one.
+        std::lock_guard write(*m_writeMutex);
+        m_onMaintenanceDue = std::move(callback);
     }
 
     void DurableCollection::AutoMaintain()
     {
         // The change is already logged and applied, so it succeeded. Tidying up is
         // extra work on top: if it fails, the caller must not be told the change
-        // failed
+        // failed.
         try {
-            const auto& c = m_collection;
-            const std::uint32_t percent = m_options.compactWhenDeletedPercent;
-            const bool compactDue = percent > 0 && c.DeletedCount() > 0 &&
-                                    c.DeletedCount() * 100 > c.SlotCount() * percent;
-
-            const std::uint64_t every = m_options.checkpointEveryChanges;
-            const bool checkpointDue = every > 0 && m_lastLsn - m_checkpointLsn >= every;
+            const bool compactDue    = CompactDue();
+            const bool checkpointDue = CheckpointDue();
 
             if (compactDue) {
-                m_collection.Compact();     // not logged: the same ids and values remain
-                RecountMemory();
+                CompactLocked();
                 FailPoint("maintain.after_compact");
             }
             if (compactDue || checkpointDue)
-                Checkpoint();               // after a compaction: snapshot the new layout
+                CheckpointLocked();         // after a compaction: snapshot the new layout
         }
         catch (const InjectedCrash&) {
             throw;                          // a crash is not an error to swallow
@@ -221,21 +301,16 @@ namespace vortex::storage {
         }
     }
 
-    std::vector<core::SearchResult> DurableCollection::Search(const core::Vector& q, std::size_t topK,
-                                                              const core::Filter& filter) const
-    {
-        return m_collection.Search(q, topK, filter);   // reading changes nothing, so nothing to log
-    }
-
-    void DurableCollection::ValidateNewVector(const core::Vector& v) const
-    {
-        if (v.m_values.size() != m_collection.GetDimension())
-            throw std::invalid_argument("Vector dimension mismatch");
-        if (m_collection.SlotCount() >= std::numeric_limits<std::uint32_t>::max())
-            throw std::length_error("Collection is full");
-    }
-
     void DurableCollection::Checkpoint()
+    {
+        // Write lock only: it replaces the WAL writer, which every write uses. It only
+        // READS memory, so searches go on while the snapshot is written.
+        std::lock_guard write(*m_writeMutex);
+        EnsureOpen();
+        CheckpointLocked();
+    }
+
+    void DurableCollection::CheckpointLocked()
     {
         const auto snapshotPath = m_dir / "snapshot.vdb";
         const auto walPath      = m_dir / "wal.log";
@@ -268,5 +343,88 @@ namespace vortex::storage {
         // Reopen. If this throws, m_wal stays null and writes report it (see Wal()).
         m_wal = std::make_unique<WalWriter>(walPath.string(), m_lastLsn + 1,
                                             m_options.sync == SyncMode::Always);
+    }
+
+    void DurableCollection::Close()
+    {
+        // Both locks: waits for a running write (write lock) and for running
+        // searches (data lock), and nothing new can start until we're done.
+        std::lock_guard  write(*m_writeMutex);
+        std::unique_lock data(*m_dataMutex);
+        if (m_closed)
+            return;
+        m_closed = true;
+        m_wal.reset();                       // the file is closed: the folder can be renamed
+        m_onMaintenanceDue = {};             // never call into the database again
+    }
+
+    bool DurableCollection::IsClosed() const
+    {
+        std::shared_lock data(*m_dataMutex);
+        return m_closed;
+    }
+
+    // ── Readers ─────────────────────────────────────────────────────────────
+    // The data lock in shared mode: many at once; they wait only while a writer
+    // changes memory (apply, compact, close).
+
+    std::vector<core::SearchResult> DurableCollection::Search(const core::Vector& q, std::size_t topK,
+                                                              const core::Filter& filter) const
+    {
+        std::shared_lock data(*m_dataMutex);
+        EnsureOpen();
+        return m_collection.Search(q, topK, filter);   // reading changes nothing, so nothing to log
+    }
+
+    std::size_t DurableCollection::Count() const
+    {
+        std::shared_lock data(*m_dataMutex);
+        EnsureOpen();
+        return m_collection.Count();
+    }
+
+    bool DurableCollection::Contains(std::uint64_t id) const
+    {
+        std::shared_lock data(*m_dataMutex);
+        EnsureOpen();
+        return m_collection.Contains(id);
+    }
+
+    std::optional<core::Vector> DurableCollection::GetVector(std::uint64_t id) const
+    {
+        std::shared_lock data(*m_dataMutex);
+        EnsureOpen();
+        const core::Vector* v = m_collection.GetVector(id);
+        if (v == nullptr)
+            return std::nullopt;
+        return *v;          // a copy: the pointer itself would be invalid after the next write
+    }
+
+    core::CollectionSchema DurableCollection::GetSchema() const
+    {
+        std::shared_lock data(*m_dataMutex);
+        EnsureOpen();
+        return m_collection.GetSchema();
+    }
+
+    std::uint32_t DurableCollection::GetDimension() const
+    {
+        std::shared_lock data(*m_dataMutex);
+        EnsureOpen();
+        return m_collection.GetDimension();
+    }
+
+    std::uint64_t DurableCollection::MemoryBytes() const
+    {
+        std::shared_lock data(*m_dataMutex);
+        return m_memoryBytes;
+    }
+
+    void DurableCollection::ValidateNewVector(const core::Vector& v) const
+    {
+        if (v.m_values.size() != m_collection.GetDimension())
+            throw std::invalid_argument("Vector dimension mismatch");
+        if (m_collection.SlotCount() >= std::numeric_limits<std::uint32_t>::max())
+            throw std::length_error("Collection is full");
     }
 }

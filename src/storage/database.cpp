@@ -173,7 +173,44 @@ namespace vortex::storage {
         , m_dir(std::move(dir))
         , m_options(options)
         , m_collections(std::move(collections))
-    {}
+    {
+        for (auto& [name, collection] : m_collections)
+            Attach(*collection);
+        StartMaintenance();
+    }
+
+    Database::~Database()
+    {
+        // 1. The thread first: it must not work on a collection we're closing.
+        StopMaintenance();
+
+        // 2. Close every collection (after Close() the map is already empty). One
+        //    still held elsewhere then throws "closed" instead of writing to files
+        //    that another process may open as soon as the file lock is released.
+        //    Its callback is removed too, so nothing calls into this dead object.
+        //    No checkpoint: a destructor can't report errors. The logs have everything.
+        for (auto& [name, collection] : m_collections)
+            collection->Close();
+    }
+
+    void Database::Attach(DurableCollection& collection)
+    {
+        // A write that makes maintenance due now only wakes the background thread,
+        // instead of checkpointing while its caller waits.
+        collection.SetMaintenanceCallback([this] { RequestMaintenance(); });
+    }
+
+    void Database::StartMaintenance()
+    {
+        m_maintenance = std::jthread([this](std::stop_token stop) { MaintenanceLoop(stop); });
+    }
+
+    void Database::StopMaintenance()
+    {
+        m_maintenance.request_stop();       // also wakes it if it's sleeping
+        if (m_maintenance.joinable())
+            m_maintenance.join();
+    }
 
     Database Database::Open(const fs::path& dir, DatabaseOptions options)
     {
@@ -270,6 +307,7 @@ namespace vortex::storage {
         // Open it for use. Only the insert needs the map lock, and only for an instant.
         auto collection = std::make_shared<DurableCollection>(
             DurableCollection::Open(finalDir, m_options.durable));
+        Attach(*collection);
         {
             std::unique_lock map(*m_mapMutex);
             m_collections.emplace(name, collection);    // a copy: the map is one owner...
@@ -294,15 +332,24 @@ namespace vortex::storage {
 
         const auto dir        = CollectionsDir() / name;
         const auto droppedDir = CollectionsDir() / (std::string(kDroppedPrefix) + name);
+
+        // Out of the map: new lookups no longer find it.
+        std::shared_ptr<DurableCollection> dropped;
         {
             std::unique_lock map(*m_mapMutex);
             const auto it = m_collections.find(name);
             if (it == m_collections.end())
                 throw std::invalid_argument("Collection '" + name + "' does not exist");
-            if (it->second.use_count() > 1)
-                throw std::runtime_error("Collection '" + name + "' is in use; release it before dropping");
-            m_collections.erase(it);                    // last owner: files are closed here
+            dropped = std::move(it->second);
+            m_collections.erase(it);
         }
+
+        // Close it, without the map lock: this waits for a call that is running on
+        // it right now (maybe a long checkpoint), and lookups shouldn't wait for that.
+        // Others may still hold the object; from now on their calls throw "closed".
+        // Its log file is closed, so Windows lets us rename the folder below.
+        dropped->Close();
+        dropped.reset();
 
         // One rename: from this moment the collection is gone.
         try {
@@ -314,8 +361,10 @@ namespace vortex::storage {
         }
         catch (...) {
             // Still in place: open it again, so the database stays as it was.
+            // (Pointers taken before the drop stay closed; GetCollection gives a new one.)
             auto reopened = std::make_shared<DurableCollection>(
                 DurableCollection::Open(dir, m_options.durable));
+            Attach(*reopened);
             std::unique_lock map(*m_mapMutex);
             m_collections.emplace(name, std::move(reopened));
             throw;
@@ -355,22 +404,94 @@ namespace vortex::storage {
 
     void Database::Close()
     {
+        // 1. Stop the background thread FIRST and wait for it: it must not be
+        //    checkpointing a collection while we checkpoint and close it below, or
+        //    still write files after the file lock is released. request_stop also
+        //    wakes it if it's sleeping (condition_variable_any + stop_token).
+        //    Not under the catalog lock: the thread never takes it, but there's no
+        //    reason to block create/drop callers while we wait.
+        StopMaintenance();
+
         std::lock_guard catalog(*m_catalogMutex);       // no create / drop while closing
         if (m_closed)
             return;
 
-        // If this throws, nothing has changed yet: the database stays open.
-        CheckpointAllLocked();                          // next Open has nothing to replay
+        // 2. Checkpoint, so the next Open has nothing to replay. If this throws,
+        //    nothing has changed yet: the database stays open, so restart the thread.
+        try {
+            CheckpointAllLocked();
+        }
+        catch (...) {
+            StartMaintenance();
+            throw;
+        }
 
-        // From here on, lookups see "closed". Move the collections out under the
-        // lock, destroy them after it: closing files is slow, lookups shouldn't wait.
+        // 3. From here on, lookups see "closed". Move the collections out under the
+        //    map lock; close them after it: closing waits for running calls, and
+        //    lookups shouldn't wait for that.
         std::map<std::string, std::shared_ptr<DurableCollection>> closing;
         {
             std::unique_lock map(*m_mapMutex);
             m_closed = true;
             closing.swap(m_collections);
         }
-        closing.clear();                                // close every file...
+        // Close each one: a pointer still held elsewhere then throws "closed"
+        // instead of writing to files after we release the lock below.
+        for (auto& [name, collection] : closing)
+            collection->Close();
+        closing.clear();
         { FileLock released = std::move(m_lock); }      // ...then let others in
+    }
+
+    void Database::MaintenanceLoop(std::stop_token stop) 
+    {
+        constexpr auto kInterval = std::chrono::seconds(5);   // check at least this often
+
+        while (!stop.stop_requested())
+        {
+            // Sleep until: 5 s passed, OR a write asked for maintenance, OR a stop is requested.
+            {
+                std::unique_lock lock(m_wakeMutex);
+                m_wake.wait_for(lock, stop, kInterval, [this] { return m_wakeRequested; });
+                m_wakeRequested = false;
+            }
+
+            if (stop.stop_requested())
+                break;
+
+            // Copy the list of collections, then let go of the map lock right away.
+            std::vector<std::shared_ptr<DurableCollection>> collections;
+            {
+                std::shared_lock map(*m_mapMutex);
+                if (m_closed)
+                    break;
+                for (const auto& [name, collection] : m_collections)
+                    collections.push_back(collection);
+            }
+
+             // Do the slow work without holding any Database lock.
+            for (const auto& collection : collections)
+            {
+                if (stop.stop_requested())
+                    break;
+                try {
+                    collection->MaintainIfDue();     // checkpoint / compact, only if due
+                }
+                catch (...) {
+                    // Catch EVERYTHING here, even InjectedCrash: an exception that leaves
+                    // a thread's function calls std::terminate and ends the whole program.
+                    // Nothing is lost: the WAL still holds every change.
+                }
+            }
+        }
+    }
+
+    void Database::RequestMaintenance()
+    {
+        {
+            std::lock_guard lock(m_wakeMutex);
+            m_wakeRequested = true;
+        }
+        m_wake.notify_one();
     }
 }

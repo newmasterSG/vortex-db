@@ -1,8 +1,11 @@
 #pragma once
 #include <filesystem>
 #include <map>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <stop_token>
+#include <thread>
 #include <optional>
 #include <string>
 #include <vector>
@@ -88,22 +91,30 @@ namespace vortex::storage {
             // process has it open, or if a collection can't be opened (naming it).
             static Database Open(const std::filesystem::path& dir, DatabaseOptions options = {});
 
-            // The caller becomes a co-owner: the collection stays alive while the
-            // returned pointer exists, even if another thread drops it meanwhile.
+            // Without Close(): like a crash, nothing is checkpointed (the logs are
+            // replayed on the next Open). Stops the background thread and closes every
+            // collection, so one still held elsewhere can't write to the files once
+            // the lock is released: it throws "closed" instead.
+            ~Database();
+
+            // The caller becomes a co-owner: the object stays alive (no crash) while the
+            // returned pointer exists. If another thread drops it meanwhile, every call
+            // on it throws "closed".
             // From a spec: unset fields come from the database defaults.
             std::shared_ptr<DurableCollection> CreateCollection(const std::string& name, const CollectionSpec& spec);
             // From a full schema: used exactly as given (only its name is set to `name`).
             std::shared_ptr<DurableCollection> CreateCollection(const std::string& name, core::CollectionSchema schema);
             std::shared_ptr<DurableCollection> GetCollection(const std::string& name);   // empty if it doesn't exist
 
-            // Throws if it doesn't exist, or if anyone still holds a pointer to it
-            // (its files must be closed before the folder can go).
+            // Throws std::invalid_argument if it doesn't exist. Works even while other
+            // threads hold the collection: it is closed first (waiting for a running
+            // call), and from then on every call on their pointer throws "closed".
             void DropCollection(const std::string& name);
             std::vector<std::string> ListCollections() const;           // sorted
 
             void CheckpointAll();
-            // Checkpoint all, close every collection, release the lock. Collections
-            // still held elsewhere close only when the last pointer goes away.
+            // Checkpoint all, close every collection, release the lock. A collection
+            // still held elsewhere stays in memory, but every call on it throws "closed".
             void Close();
 
             const DatabaseOptions& GetOptions() const { return m_options; }
@@ -117,7 +128,7 @@ namespace vortex::storage {
             std::map<std::string, std::shared_ptr<DurableCollection>> m_collections;
             bool                    m_closed = false;
 
-            // Two locks (behind unique_ptr, so Database stays movable):
+            // Two locks:
             //  - catalog: one create / drop / close / checkpoint-all at a time; held
             //    during their slow file work. Its holder may READ m_collections and
             //    m_closed without the map lock: only catalog holders change them.
@@ -127,6 +138,18 @@ namespace vortex::storage {
             // either: they aren't recursive, the thread would wait for itself.
             std::unique_ptr<std::mutex>        m_catalogMutex = std::make_unique<std::mutex>();
             std::unique_ptr<std::shared_mutex> m_mapMutex     = std::make_unique<std::shared_mutex>();
+            // Background maintenance (see MaintenanceLoop). It sleeps on m_wake until
+            // the timer runs out, RequestMaintenance() is called, or a stop is requested.
+            std::mutex                  m_wakeMutex;
+            std::condition_variable_any m_wake;
+            bool                        m_wakeRequested = false;   // protected by m_wakeMutex
+
+            // MUST stay the LAST member. Members are destroyed in reverse order, so the
+            // thread is stopped and joined first, while everything it uses (the wake
+            // members, the map, the mutexes) still exists.
+            // It also captures `this`: the mutex and condition variable above make
+            // Database non-movable, which keeps that pointer valid.
+            std::jthread                m_maintenance;
 
             Database(FileLock lock, std::filesystem::path dir, DatabaseOptions options,
                      std::map<std::string, std::shared_ptr<DurableCollection>> collections);
@@ -134,5 +157,18 @@ namespace vortex::storage {
             std::filesystem::path CollectionsDir() const { return m_dir / "collections"; }
             void EnsureOpen() const;            // caller holds the catalog or the map lock
             void CheckpointAllLocked();         // caller holds the catalog lock
+            void MaintenanceLoop(std::stop_token stop);
+
+            // Wakes the background thread now instead of at its next timer tick.
+            // Called by a collection's write (through the callback set in Attach).
+            void RequestMaintenance();
+
+            // Sets the callback that lets a collection's writes call RequestMaintenance.
+            // DurableCollection::Close removes it again.
+            void Attach(DurableCollection& collection);
+
+            // Start the background thread / stop it and wait until it has finished.
+            void StartMaintenance();
+            void StopMaintenance();
     };
 }
