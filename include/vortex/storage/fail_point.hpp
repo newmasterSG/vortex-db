@@ -12,7 +12,9 @@ namespace vortex::storage {
     // The test then throws the objects away and reopens from disk, which is
     // exactly what a restarted process sees.
     //
-    // Not thread-safe: one armed failpoint for the whole process, for tests only.
+    // Thread-safe (any thread may reach a failpoint while a test arms one), but
+    // there is one armed failpoint for the whole process: for tests only.
+    // If several threads reach the armed hit at once, exactly one of them throws.
 
     // Deliberately not derived from std::exception, so no catch (std::exception&)
     // can swallow it by accident.

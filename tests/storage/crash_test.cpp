@@ -1,10 +1,12 @@
 #include <gtest/gtest.h>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <map>
 #include <optional>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 #include "vortex/storage/durable_collection.hpp"
 #include "vortex/storage/fail_point.hpp"
@@ -147,7 +149,7 @@ TEST_P(CrashTest, RecoversAtEveryHitOfThisFailpoint) {
         {
             std::optional<DurableCollection> d;
             ASSERT_NO_THROW(d.emplace(DurableCollection::Open(dir, kOptions)));
-            recovered = State(d->Get());
+            recovered = d->Read(State);
             EXPECT_TRUE(recovered == before || recovered == inFlight)
                 << "recovered " << Describe(recovered)
                 << "\nbefore    " << Describe(before)
@@ -161,7 +163,7 @@ TEST_P(CrashTest, RecoversAtEveryHitOfThisFailpoint) {
         auto d = DurableCollection::Open(dir, kOptions);
         auto expected = recovered;
         expected[1000] = {7.0f, 7.0f};
-        EXPECT_EQ(State(d.Get()), expected);
+        EXPECT_EQ(d.Read(State), expected);
     }
 
     // Every failpoint must actually be reached, or this test checks nothing.
@@ -202,4 +204,27 @@ TEST(FailPointTest, FiresOnTheArmedHitOnly) {
     EXPECT_TRUE(FailPointFired());
     EXPECT_NO_THROW(FailPoint("x"));    // fires once
     DisarmFailPoints();
+}
+
+// ── The failpoints themselves, from many threads ────────────────────────────
+
+TEST(FailPointThreads, ExactlyOneThreadCrashesOnTheArmedHit) {
+    ArmFailPoint("test.race", 200);                 // the 200th time any thread gets there
+    std::atomic<int> crashes {0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < 100; ++i) {         // 800 hits in total
+                try { FailPoint("test.race"); }
+                catch (const InjectedCrash&) { ++crashes; }
+                FailPoint("test.other");            // a different name never fires
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+
+    EXPECT_EQ(crashes.load(), 1);
+    EXPECT_TRUE(FailPointFired());
+    DisarmFailPoints();
+    EXPECT_NO_THROW(FailPoint("test.race"));        // disarmed: nothing happens
 }

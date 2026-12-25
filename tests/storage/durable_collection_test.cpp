@@ -1,6 +1,11 @@
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <future>
+#include <optional>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -76,15 +81,15 @@ TEST_F(DurableCollectionTest, CreateWritesSnapshotAndEmptyLog) {
     EXPECT_TRUE(fs::exists(SnapshotPath()));
     EXPECT_TRUE(fs::exists(WalPath()));
     EXPECT_EQ(fs::file_size(WalPath()), 0u);
-    EXPECT_EQ(d.Get().Count(), 0u);
+    EXPECT_EQ(d.Count(), 0u);
 }
 
 TEST_F(DurableCollectionTest, CreateKeepsTheSchema) {
     { auto d = DurableCollection::Create(dir, Schema(IndexType::Hnsw)); }
     auto d = DurableCollection::Open(dir);
-    EXPECT_EQ(d.Get().GetSchema().name, "test");
-    EXPECT_EQ(d.Get().GetDimension(), kDim);
-    EXPECT_EQ(d.Get().GetSchema().indexType, IndexType::Hnsw);
+    EXPECT_EQ(d.GetSchema().name, "test");
+    EXPECT_EQ(d.GetDimension(), kDim);
+    EXPECT_EQ(d.GetSchema().indexType, IndexType::Hnsw);
 }
 
 TEST_F(DurableCollectionTest, CreateTwiceThrows) {
@@ -92,7 +97,7 @@ TEST_F(DurableCollectionTest, CreateTwiceThrows) {
     EXPECT_THROW(DurableCollection::Create(dir, Schema()), std::runtime_error);
 
     // The existing data was not overwritten.
-    EXPECT_EQ(DurableCollection::Open(dir).Get().Count(), 1u);
+    EXPECT_EQ(DurableCollection::Open(dir).Count(), 1u);
 }
 
 TEST_F(DurableCollectionTest, OpenMissingCollectionThrows) {
@@ -109,9 +114,9 @@ TEST_F(DurableCollectionTest, AddsSurviveCrash) {
         d.AddVector(V(3, 1, 1));
     }   // crash
     auto d = DurableCollection::Open(dir);
-    EXPECT_EQ(d.Get().Count(), 3u);
-    ASSERT_NE(d.Get().GetVector(2), nullptr);
-    EXPECT_EQ(d.Get().GetVector(2)->m_values, (std::vector<float>{0, 1}));
+    EXPECT_EQ(d.Count(), 3u);
+    ASSERT_TRUE(d.GetVector(2).has_value());
+    EXPECT_EQ(d.GetVector(2)->m_values, (std::vector<float>{0, 1}));
 }
 
 TEST_F(DurableCollectionTest, EveryOperationTypeReplays) {
@@ -124,19 +129,19 @@ TEST_F(DurableCollectionTest, EveryOperationTypeReplays) {
         d.Upsert(V(2, 5, 5));      // replace an existing one
         d.Upsert(V(4, 2, 2));      // upsert a new one
         d.RemoveVector(1);
-        before = State(d.Get());
+        before = d.Read(State);
     }
     auto d = DurableCollection::Open(dir);
-    EXPECT_EQ(State(d.Get()), before);
-    EXPECT_EQ(d.Get().GetVector(1), nullptr);
-    EXPECT_EQ(d.Get().GetVector(2)->m_values, (std::vector<float>{5, 5}));
+    EXPECT_EQ(d.Read(State), before);
+    EXPECT_FALSE(d.GetVector(1).has_value());
+    EXPECT_EQ(d.GetVector(2)->m_values, (std::vector<float>{5, 5}));
 }
 
 TEST_F(DurableCollectionTest, ReopenTwiceDoesNotApplyAnythingTwice) {
     { auto d = DurableCollection::Create(dir, Schema()); d.AddVector(V(1, 1, 0)); }
     { auto d = DurableCollection::Open(dir); d.AddVector(V(2, 0, 1)); }
     auto d = DurableCollection::Open(dir);   // replays Add 1 and Add 2: no duplicate error
-    EXPECT_EQ(d.Get().Count(), 2u);
+    EXPECT_EQ(d.Count(), 2u);
 }
 
 TEST_F(DurableCollectionTest, RemovedIdCanBeAddedAgainAcrossCrash) {
@@ -147,8 +152,8 @@ TEST_F(DurableCollectionTest, RemovedIdCanBeAddedAgainAcrossCrash) {
         d.AddVector(V(1, 0, 1));
     }
     auto d = DurableCollection::Open(dir);
-    EXPECT_EQ(d.Get().Count(), 1u);
-    EXPECT_EQ(d.Get().GetVector(1)->m_values, (std::vector<float>{0, 1}));
+    EXPECT_EQ(d.Count(), 1u);
+    EXPECT_EQ(d.GetVector(1)->m_values, (std::vector<float>{0, 1}));
 }
 
 // ── Validate before logging: rejected changes leave no trace ────────────────
@@ -163,8 +168,8 @@ TEST_F(DurableCollectionTest, InvalidChangesThrowAndWriteNothing) {
     EXPECT_THROW(d.Upsert(Vector(1, {1.0f})), std::invalid_argument);                 // wrong dimension
 
     EXPECT_EQ(fs::file_size(WalPath()), walSize);
-    EXPECT_EQ(d.Get().Count(), 1u);
-    EXPECT_EQ(d.Get().GetVector(1)->m_values, (std::vector<float>{1, 0}));
+    EXPECT_EQ(d.Count(), 1u);
+    EXPECT_EQ(d.GetVector(1)->m_values, (std::vector<float>{1, 0}));
 }
 
 TEST_F(DurableCollectionTest, RemovingMissingIdWritesNothing) {
@@ -174,7 +179,7 @@ TEST_F(DurableCollectionTest, RemovingMissingIdWritesNothing) {
 
     d.RemoveVector(42);
     EXPECT_EQ(fs::file_size(WalPath()), walSize);
-    EXPECT_EQ(d.Get().Count(), 1u);
+    EXPECT_EQ(d.Count(), 1u);
 }
 
 TEST_F(DurableCollectionTest, CollectionStillOpensAfterRejectedChange) {
@@ -198,7 +203,7 @@ TEST_F(DurableCollectionTest, CheckpointEmptiesLogAndKeepsData) {
         EXPECT_EQ(CollectionStorage::LoadSnapshot(SnapshotPath().string()).lastLsn, 5u);
     }
     auto d = DurableCollection::Open(dir);
-    EXPECT_EQ(d.Get().Count(), 5u);
+    EXPECT_EQ(d.Count(), 5u);
 }
 
 TEST_F(DurableCollectionTest, SnapshotAndNewerLogRecordsCombine) {
@@ -212,10 +217,10 @@ TEST_F(DurableCollectionTest, SnapshotAndNewerLogRecordsCombine) {
         d.RemoveVector(2);
     }   // crash after the checkpoint
     auto d = DurableCollection::Open(dir);
-    EXPECT_EQ(d.Get().Count(), 5u);   // 1, 3, 4, 5, 6
-    EXPECT_EQ(d.Get().GetVector(2), nullptr);
-    EXPECT_EQ(d.Get().GetVector(1)->m_values, (std::vector<float>{9, 9}));
-    ASSERT_NE(d.Get().GetVector(6), nullptr);
+    EXPECT_EQ(d.Count(), 5u);   // 1, 3, 4, 5, 6
+    EXPECT_FALSE(d.GetVector(2).has_value());
+    EXPECT_EQ(d.GetVector(1)->m_values, (std::vector<float>{9, 9}));
+    ASSERT_TRUE(d.GetVector(6).has_value());
 }
 
 TEST_F(DurableCollectionTest, LsnsContinueAfterCheckpointAndReopen) {
@@ -243,13 +248,13 @@ TEST_F(DurableCollectionTest, CrashBetweenSnapshotAndLogTruncation) {
         auto d = DurableCollection::Create(dir, Schema());
         for (std::uint64_t id = 1; id <= 5; ++id)
             d.AddVector(V(id, static_cast<float>(id), 1));
-        CollectionStorage::Save(d.Get(), SnapshotPath().string(), 5);
+        d.Read([&](const Collection& c) { CollectionStorage::Save(c, SnapshotPath().string(), 5); });
     }
     ASSERT_EQ(ReadWal().size(), 5u);
 
     // Without the LSN skip, Open would apply Add 1..5 again: duplicate id.
     auto d = DurableCollection::Open(dir);
-    EXPECT_EQ(d.Get().Count(), 5u);
+    EXPECT_EQ(d.Count(), 5u);
 
     // And numbering continues after the snapshot.
     d.AddVector(V(6, 6, 1));
@@ -266,7 +271,7 @@ TEST_F(DurableCollectionTest, CrashWhileWritingSnapshotLeavesTmpThatIsIgnored) {
     { std::ofstream tmp(SnapshotPath().string() + ".tmp", std::ios::binary); tmp << "half a snapshot"; }
 
     auto d = DurableCollection::Open(dir);   // old snapshot + full log
-    EXPECT_EQ(d.Get().Count(), 2u);
+    EXPECT_EQ(d.Count(), 2u);
 }
 
 TEST_F(DurableCollectionTest, CheckpointTwiceInARow) {
@@ -276,7 +281,7 @@ TEST_F(DurableCollectionTest, CheckpointTwiceInARow) {
     d.Checkpoint();
     d.AddVector(V(2, 0, 1));
     EXPECT_EQ(ReadWal().back().lsn, 2u);
-    EXPECT_EQ(DurableCollection::Open(dir).Get().Count(), 2u);
+    EXPECT_EQ(DurableCollection::Open(dir).Count(), 2u);
 }
 
 // ── Torn log tail ───────────────────────────────────────────────────────────
@@ -295,12 +300,12 @@ TEST_F(DurableCollectionTest, TornTailIsCutAndNewChangesAreKept) {
 
     {
         auto d = DurableCollection::Open(dir);
-        EXPECT_EQ(d.Get().Count(), 2u);
+        EXPECT_EQ(d.Count(), 2u);
         EXPECT_EQ(fs::file_size(WalPath()), goodSize);   // garbage cut off
         d.AddVector(V(3, 1, 1));
     }
     auto d = DurableCollection::Open(dir);
-    EXPECT_EQ(d.Get().Count(), 3u);   // the record after the cut is readable
+    EXPECT_EQ(d.Count(), 3u);   // the record after the cut is readable
 }
 
 TEST_F(DurableCollectionTest, LogCutAtEveryByteOpensWithCompleteRecords) {
@@ -325,7 +330,7 @@ TEST_F(DurableCollectionTest, LogCutAtEveryByteOpensWithCompleteRecords) {
         }
         ASSERT_NO_THROW({
             auto d = DurableCollection::Open(dir, NoAuto());
-            EXPECT_LE(d.Get().Count(), 2u);
+            EXPECT_LE(d.Count(), 2u);
         }) << "cut at " << cut;
     }
 }
@@ -342,12 +347,12 @@ TEST_F(DurableCollectionTest, AutoCompactionRunsAndStateSurvivesReopen) {
             d.RemoveVector(id);
 
         // More than 20% deleted triggers Compact, so tombstones don't pile up.
-        EXPECT_LE(d.Get().DeletedCount() * 5, d.Get().SlotCount());
-        EXPECT_GT(d.Get().GetCompactionCount(), 0u);
-        before = State(d.Get());
+        EXPECT_LE(d.Read([](const Collection& c) { return c.DeletedCount(); }) * 5, d.Read([](const Collection& c) { return c.SlotCount(); }));
+        EXPECT_GT(d.Read([](const Collection& c) { return c.GetCompactionCount(); }), 0u);
+        before = d.Read(State);
     }
     auto d = DurableCollection::Open(dir);
-    EXPECT_EQ(State(d.Get()), before);
+    EXPECT_EQ(d.Read(State), before);
 }
 
 TEST_F(DurableCollectionTest, CompactionHappensAtTheThreshold) {
@@ -358,13 +363,13 @@ TEST_F(DurableCollectionTest, CompactionHappensAtTheThreshold) {
 
     d.RemoveVector(1);
     d.RemoveVector(2);                      // 2 of 10 = 20%: not MORE than 20%
-    EXPECT_EQ(d.Get().GetCompactionCount(), 0u);
-    EXPECT_EQ(d.Get().DeletedCount(), 2u);
+    EXPECT_EQ(d.Read([](const Collection& c) { return c.GetCompactionCount(); }), 0u);
+    EXPECT_EQ(d.Read([](const Collection& c) { return c.DeletedCount(); }), 2u);
 
     d.RemoveVector(3);                      // 30%: compact
-    EXPECT_EQ(d.Get().GetCompactionCount(), 1u);
-    EXPECT_EQ(d.Get().DeletedCount(), 0u);
-    EXPECT_EQ(d.Get().SlotCount(), 7u);
+    EXPECT_EQ(d.Read([](const Collection& c) { return c.GetCompactionCount(); }), 1u);
+    EXPECT_EQ(d.Read([](const Collection& c) { return c.DeletedCount(); }), 0u);
+    EXPECT_EQ(d.Read([](const Collection& c) { return c.SlotCount(); }), 7u);
 }
 
 TEST_F(DurableCollectionTest, UpsertTombstonesAlsoTriggerCompaction) {
@@ -374,9 +379,9 @@ TEST_F(DurableCollectionTest, UpsertTombstonesAlsoTriggerCompaction) {
     for (std::uint64_t id = 1; id <= 4; ++id)
         d.Upsert(V(id, 0, static_cast<float>(id)));   // each replacement leaves a tombstone
 
-    EXPECT_GT(d.Get().GetCompactionCount(), 0u);
-    EXPECT_EQ(d.Get().Count(), 10u);
-    EXPECT_EQ(d.Get().GetVector(4)->m_values, (std::vector<float>{0, 4}));
+    EXPECT_GT(d.Read([](const Collection& c) { return c.GetCompactionCount(); }), 0u);
+    EXPECT_EQ(d.Count(), 10u);
+    EXPECT_EQ(d.GetVector(4)->m_values, (std::vector<float>{0, 4}));
 }
 
 TEST_F(DurableCollectionTest, CompactionIsFollowedByCheckpoint) {
@@ -399,8 +404,8 @@ TEST_F(DurableCollectionTest, NoCompactionWhenTurnedOff) {
         d.AddVector(V(id, static_cast<float>(id), 1));
     for (std::uint64_t id = 1; id <= 3; ++id)
         d.RemoveVector(id);
-    EXPECT_EQ(d.Get().GetCompactionCount(), 0u);
-    EXPECT_EQ(d.Get().DeletedCount(), 3u);
+    EXPECT_EQ(d.Read([](const Collection& c) { return c.GetCompactionCount(); }), 0u);
+    EXPECT_EQ(d.Read([](const Collection& c) { return c.DeletedCount(); }), 3u);
 }
 
 // ── Automatic checkpoints ───────────────────────────────────────────────────
@@ -451,15 +456,15 @@ TEST_F(DurableCollectionTest, StateSurvivesManyAutomaticCheckpointsAndCompaction
         for (int step = 0; step < 300; ++step) {
             const std::uint64_t id = rng() % 40;
             switch (rng() % 3) {
-                case 0: if (!d.Get().Contains(id)) d.AddVector(V(id, float(step), 1)); break;
+                case 0: if (!d.Contains(id)) d.AddVector(V(id, float(step), 1)); break;
                 case 1: d.Upsert(V(id, 1, float(step)));                                break;
                 case 2: d.RemoveVector(id);                                             break;
             }
         }
-        before = State(d.Get());
+        before = d.Read(State);
     }   // crash somewhere between checkpoints
     auto d = DurableCollection::Open(dir, small);
-    EXPECT_EQ(State(d.Get()), before);
+    EXPECT_EQ(d.Read(State), before);
 }
 
 TEST_F(DurableCollectionTest, HnswSearchIsTheSameAfterCrashAndAfterCheckpoint) {
@@ -495,7 +500,7 @@ TEST_F(DurableCollectionTest, HnswSearchIsTheSameAfterCrashAndAfterCheckpoint) {
     // from before. Check what must hold: full results, no deleted ids.
     {
         auto d = DurableCollection::Open(dir);
-        EXPECT_EQ(d.Get().Count(), 180u);
+        EXPECT_EQ(d.Count(), 180u);
         for (const auto& q : queries) {
             const auto got = ids(d.Search(q, 10));
             EXPECT_EQ(got.size(), 10u);
@@ -540,7 +545,7 @@ TEST_F(DurableCollectionTest, NoLimitByDefault) {
     auto d = DurableCollection::Create(dir, Schema(), NoAuto());
     for (std::uint64_t id = 1; id <= 1000; ++id)
         d.AddVector(V(id, 1.0f, static_cast<float>(id)));
-    EXPECT_EQ(d.Get().Count(), 1000u);
+    EXPECT_EQ(d.Count(), 1000u);
 }
 
 TEST_F(DurableCollectionTest, AddOverTheLimitThrowsAndLogsNothing) {
@@ -554,7 +559,7 @@ TEST_F(DurableCollectionTest, AddOverTheLimitThrowsAndLogsNothing) {
     EXPECT_THROW(d.AddVector(V(4, 1.0f, 4.0f)), std::length_error);
     EXPECT_THROW(d.Upsert(V(4, 1.0f, 4.0f)), std::length_error);
     EXPECT_EQ(fs::file_size(WalPath()), walSize);   // validate before log
-    EXPECT_EQ(d.Get().Count(), 3u);
+    EXPECT_EQ(d.Count(), 3u);
 }
 
 TEST_F(DurableCollectionTest, RemoveIsAlwaysAllowedAndFreesRoomViaCompaction) {
@@ -567,7 +572,7 @@ TEST_F(DurableCollectionTest, RemoveIsAlwaysAllowedAndFreesRoomViaCompaction) {
     d.RemoveVector(2);                       // a tombstone: still uses memory
     EXPECT_EQ(d.MemoryBytes(), 3 * OneSlot());
     EXPECT_NO_THROW(d.AddVector(V(4, 1.0f, 4.0f)));   // compacts first, then fits
-    EXPECT_EQ(d.Get().DeletedCount(), 0u);
+    EXPECT_EQ(d.Read([](const Collection& c) { return c.DeletedCount(); }), 0u);
     EXPECT_EQ(d.MemoryBytes(), 3 * OneSlot());
 }
 
@@ -581,7 +586,7 @@ TEST_F(DurableCollectionTest, UpsertOfExistingIdNeedsRoomForTheNewCopy) {
     EXPECT_THROW(d.Upsert(V(1, 5.0f, 5.0f)), std::length_error);
     d.RemoveVector(2);
     EXPECT_NO_THROW(d.Upsert(V(1, 5.0f, 5.0f)));
-    EXPECT_EQ(d.Get().GetVector(1)->m_values, (std::vector<float>{5.0f, 5.0f}));
+    EXPECT_EQ(d.GetVector(1)->m_values, (std::vector<float>{5.0f, 5.0f}));
 }
 
 TEST_F(DurableCollectionTest, MemoryIsCountedAgainAfterReopen) {
@@ -607,6 +612,149 @@ TEST_F(DurableCollectionTest, ReplayIgnoresTheLimit) {
     DurableOptions o = NoAuto();
     o.maxMemoryBytes = OneSlot();
     auto d = DurableCollection::Open(dir, o);
-    EXPECT_EQ(d.Get().Count(), 10u);
+    EXPECT_EQ(d.Count(), 10u);
     EXPECT_THROW(d.AddVector(V(11, 1.0f, 11.0f)), std::length_error);
+}
+
+// ── Safe readers ────────────────────────────────────────────────────────────
+
+TEST_F(DurableCollectionTest, GetVectorReturnsACopyThatStaysValid) {
+    auto d = DurableCollection::Create(dir, Schema(), NoAuto());
+    d.AddVector(V(1, 1.0f, 2.0f));
+
+    const std::optional<Vector> copy = d.GetVector(1);
+    ASSERT_TRUE(copy.has_value());
+
+    d.Upsert(V(1, 9.0f, 9.0f));                    // replaces it in memory...
+    d.RemoveVector(1);                             // ...and removes it
+
+    EXPECT_EQ(copy->m_values, (std::vector<float>{1.0f, 2.0f}));   // ...the copy doesn't care
+    EXPECT_FALSE(d.GetVector(1).has_value());      // deleted: empty
+    EXPECT_FALSE(d.GetVector(42).has_value());     // unknown: empty
+}
+
+TEST_F(DurableCollectionTest, SimpleReadersMatchTheCollection) {
+    auto d = DurableCollection::Create(dir, Schema(IndexType::Hnsw), NoAuto());
+    d.AddVector(V(1, 1.0f, 0.0f));
+    d.AddVector(V(2, 0.0f, 1.0f));
+    d.RemoveVector(1);
+
+    EXPECT_EQ(d.Count(), 1u);
+    EXPECT_FALSE(d.Contains(1));
+    EXPECT_TRUE(d.Contains(2));
+    EXPECT_EQ(d.GetDimension(), kDim);
+    EXPECT_EQ(d.GetSchema().indexType, IndexType::Hnsw);
+    EXPECT_EQ(d.Read([](const Collection& c) { return c.SlotCount(); }), 2u);
+    EXPECT_EQ(d.Read([](const Collection& c) { return c.DeletedCount(); }), 1u);
+}
+
+// ── Close ───────────────────────────────────────────────────────────────────
+
+TEST_F(DurableCollectionTest, CloseTurnsEveryCallOff) {
+    auto d = DurableCollection::Create(dir, Schema(), NoAuto());
+    d.AddVector(V(1, 1.0f, 0.0f));
+    d.Close();
+
+    EXPECT_TRUE(d.IsClosed());
+    EXPECT_THROW(d.AddVector(V(2, 0.0f, 1.0f)), std::logic_error);
+    EXPECT_THROW(d.Upsert(V(1, 0.0f, 1.0f)), std::logic_error);
+    EXPECT_THROW(d.RemoveVector(1), std::logic_error);
+    EXPECT_THROW(d.Search(V(0, 1.0f, 0.0f), 1), std::logic_error);
+    EXPECT_THROW(d.Count(), std::logic_error);
+    EXPECT_THROW(d.GetVector(1), std::logic_error);
+    EXPECT_THROW(d.Read([](const Collection& c) { return c.Count(); }), std::logic_error);
+    EXPECT_THROW(d.Checkpoint(), std::logic_error);
+    EXPECT_NO_THROW(d.MaintainIfDue());            // the background thread: just nothing to do
+    EXPECT_NO_THROW(d.Close());                    // twice is fine
+}
+
+TEST_F(DurableCollectionTest, CloseLosesNothing) {
+    {
+        auto d = DurableCollection::Create(dir, Schema(), NoAuto());
+        d.AddVector(V(1, 1.0f, 0.0f));
+        d.AddVector(V(2, 0.0f, 1.0f));
+        d.Close();                                 // no checkpoint: the log has both
+    }
+    EXPECT_EQ(DurableCollection::Open(dir).Count(), 2u);
+}
+
+TEST_F(DurableCollectionTest, CloseReleasesTheFilesSoTheFolderCanBeRenamed) {
+    auto d = DurableCollection::Create(dir, Schema(), NoAuto());
+    d.AddVector(V(1, 1.0f, 0.0f));
+    d.Close();
+
+    // What DropCollection does next. On Windows this fails while wal.log is open.
+    const auto moved = fs::path(dir.string() + "_moved");
+    fs::remove_all(moved);
+    EXPECT_NO_THROW(fs::rename(dir, moved));
+    fs::remove_all(moved);
+}
+
+// ── Readers don't wait for a writer's disk work ─────────────────────────────
+
+TEST_F(DurableCollectionTest, SearchRunsWhileAWriterHoldsTheWriteLock) {
+    DurableOptions o = NoAuto();
+    o.checkpointEveryChanges = 1;                  // every write calls the callback
+    auto d = DurableCollection::Create(dir, Schema(), o);
+    d.AddVector(V(1, 1.0f, 0.0f));                 // no callback yet: checkpoints inline
+
+    // The callback runs inside AddVector with the WRITE lock held, exactly the state
+    // a writer is in while it waits for the disk. A search on another thread must
+    // finish anyway. (With one lock for everything, it would wait forever: this
+    // thread holds the lock and waits for the search.)
+    std::promise<std::size_t> result;
+    std::future<std::size_t>  found = result.get_future();
+    std::thread searcher;
+    bool finishedInTime = false;
+    d.SetMaintenanceCallback([&] {
+        searcher = std::thread([&] { result.set_value(d.Search(V(0, 1.0f, 0.0f), 5).size()); });
+        // Wait at most 2 s, then return anyway: if the search is blocked, it can only
+        // finish after this write lets go, and the test fails instead of hanging.
+        finishedInTime = found.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    });
+
+    d.AddVector(V(2, 0.0f, 1.0f));
+    searcher.join();
+    d.SetMaintenanceCallback({});
+    EXPECT_TRUE(finishedInTime) << "the search was blocked by the writer";
+    EXPECT_EQ(found.get(), 2u);                    // and the new vector was already visible
+}
+
+TEST_F(DurableCollectionTest, ManyReadersAndOneSyncingWriter) {
+    // SyncMode::Always: every write really waits for the disk.
+    auto d = DurableCollection::Create(dir, Schema(IndexType::Hnsw), DurableOptions{.checkpointEveryChanges = 20});
+    for (std::uint64_t id = 1; id <= 50; ++id)
+        d.AddVector(V(id, 1.0f, static_cast<float>(id)));
+
+    std::atomic<bool> stop {false};
+    std::atomic<int>  failures {0};
+    std::atomic<int>  searches {0};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&] {
+            try {
+                while (!stop) {
+                    const auto results = d.Search(V(0, 1.0f, 3.0f), 5);
+                    for (const auto& r : results)                // a correct copy, or nothing
+                        if (const auto v = d.GetVector(r.id); v && v->m_Id != r.id) ++failures;
+                    if (results.empty()) ++failures;
+                    ++searches;
+                }
+            }
+            catch (...) { ++failures; }
+        });
+    }
+    for (std::uint64_t id = 51; id <= 150; ++id) {
+        d.AddVector(V(id, 1.0f, static_cast<float>(id)));
+        if (id % 4 == 0) d.RemoveVector(id - 40);
+        if (id % 5 == 0) d.Upsert(V(id - 30, 2.0f, static_cast<float>(id)));
+    }
+    stop = true;
+    for (auto& r : readers) r.join();
+
+    EXPECT_EQ(failures.load(), 0);
+    EXPECT_GT(searches.load(), 0);
+    const auto live = d.Count();
+    d.Close();
+    EXPECT_EQ(DurableCollection::Open(dir).Count(), live);
 }

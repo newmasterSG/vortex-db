@@ -6,8 +6,6 @@
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
-#include <sys/stat.h>
-#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <utility>
@@ -90,20 +88,15 @@ void CollectionStorage::Save(
     std::uint64_t lastLsn
 )
 {
-    struct _stat sb;
-    if (_stat(path.c_str(), &sb) == 0)
+    // Something other than a file with this name (a folder, a device): refuse.
+    // std::filesystem instead of _stat, so this compiles on Linux too.
     {
-        if ((sb.st_mode & _S_IFMT) != _S_IFREG)
-        {
-            throw std::runtime_error("Path is not a regular file");
-        }
-    }
-    else 
-    {
-        if (errno != ENOENT)
-        {
+        std::error_code ec;
+        const auto status = std::filesystem::status(path, ec);
+        if (ec && ec != std::errc::no_such_file_or_directory)
             throw std::runtime_error("Failed to inspect file");
-        }
+        if (std::filesystem::exists(status) && !std::filesystem::is_regular_file(status))
+            throw std::runtime_error("Path is not a regular file");
     }
     const std::string tmpPath = path + ".tmp";
     {
