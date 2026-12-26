@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <optional>
 #include <stdexcept>
@@ -49,6 +50,8 @@ namespace vortex::index {
         explicit Index(MetricType type) : m_metric(type) {}
 
         // One rule for every index: higher score = closer match.
+        // For Euclidean this is the negative SQUARED distance: same order, no sqrt.
+        // Pass it through FinalScore before returning it to the user.
         // queryNorm is the query's magnitude, computed once per search by the caller
         // (only used for Cosine). Returns nullopt when the vector cannot be scored
         // (a zero vector under Cosine), so the caller should skip it.
@@ -57,16 +60,27 @@ namespace vortex::index {
             const core::Vector& vector,
             float queryNorm
         ) const {
+            // Dimensions are not checked here: PrepareQuery checks the query, and
+            // Collection checks every vector it stores.
+            const float* a = query.m_values.data();
+            const float* b = vector.m_values.data();
+            const std::size_t n = query.m_values.size();
+
             switch (m_metric) {
                 case MetricType::Cosine: {
-                    const float norm = core::Distance::Magnitude(vector);
+                    const float norm = vector.m_norm;
                     if (norm == 0.0f) return std::nullopt;
-                    return core::Distance::DotProduct(query, vector) / (queryNorm * norm);
+                    return core::Distance::DotUnchecked(a, b, n) / (queryNorm * norm);
                 }
-                case MetricType::DotProduct: return core::Distance::DotProduct(query, vector);
-                case MetricType::Euclidean:  return -core::Distance::Euclidean(query, vector);
+                case MetricType::DotProduct: return core::Distance::DotUnchecked(a, b, n);
+                case MetricType::Euclidean:  return -core::Distance::SquaredEuclideanUnchecked(a, b, n);
             }
             throw std::logic_error("Unknown metric");
+        }
+
+        // Turns a Score into the one users see: for Euclidean, the negative distance.
+        float FinalScore(float score) const {
+            return m_metric == MetricType::Euclidean ? -std::sqrt(-score) : score;
         }
 
         // Checks the query and returns its norm (Cosine) or 0. Throws on a wrong

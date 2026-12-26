@@ -94,7 +94,7 @@ namespace vortex::index {
 
             // VectorOf: node position â†’ the Vector itself; m_Id is the user-facing id
             // (same id BruteForceIndex returns).
-            results.push_back({ VectorOf(data, c.nodeIdx).m_Id, c.score });
+            results.push_back({ VectorOf(data, c.nodeIdx).m_Id, FinalScore(c.score) });
         }
 
         return results; 
@@ -116,7 +116,7 @@ namespace vortex::index {
     void HnswIndex::Prune(const core::Collection& data, std::uint32_t nodeIdx, std::uint32_t layer, std::size_t maxLinks) {
         // Score every neighbor against THIS node's vector (not the newly inserted one).
         const core::Vector& base = VectorOf(data, nodeIdx);
-        const float baseNorm = core::Distance::Magnitude(base);
+        const float baseNorm = base.m_norm;
 
         std::vector<Candidate> scored;
         for (std::uint32_t n : m_nodes[nodeIdx].GetNeighbors(layer))
@@ -255,7 +255,7 @@ namespace vortex::index {
         }
 
         const core::Vector& query = VectorOf(data, nodeIdx);   
-        const float queryNorm = core::Distance::Magnitude(query);
+        const float queryNorm = query.m_norm;
 
         // GREEDY SEARCH 
         std::uint32_t start = *m_entryPoint;

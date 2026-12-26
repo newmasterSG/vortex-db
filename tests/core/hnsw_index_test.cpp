@@ -153,6 +153,23 @@ TEST(HnswIndexSearchTest, SkipsZeroVectorsUnderCosine) {
 
 // ---------- Metrics ----------
 
+// Ranking uses squared distances inside; users must still get the real one.
+TEST(HnswIndexMetricTest, EuclideanScoreIsNegativeDistanceInBothIndexes) {
+    Collection c({.name = "test", .dimension = 2});
+    c.AddVector(Vector(1, {3.0f, 4.0f}));
+    const Vector query(0, {0.0f, 0.0f});
+
+    HnswIndex hnsw {MetricType::Euclidean};
+    hnsw.Build(c);
+    const auto fromHnsw  = hnsw.Search(c, query, 1);
+    const auto fromBrute = BruteForceIndex(MetricType::Euclidean).Search(c, query, 1);
+
+    ASSERT_EQ(fromHnsw.size(), 1u);
+    ASSERT_EQ(fromBrute.size(), 1u);
+    EXPECT_FLOAT_EQ(fromHnsw[0].score, -5.0f);
+    EXPECT_FLOAT_EQ(fromBrute[0].score, -5.0f);
+}
+
 TEST(HnswIndexMetricTest, EuclideanReturnsNearestFirst) {
     Collection c(CollectionSchema{.dimension = 2});
     c.AddVector(Vector(1, {1.0f, 0.0f}));    // distance 0

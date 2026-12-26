@@ -1,4 +1,5 @@
 #include "vortex/core/vector.hpp"
+#include "vortex/core/distance.hpp"
 #include <utility>
 
 namespace vortex::core {
@@ -8,6 +9,7 @@ namespace vortex::core {
           m_dimension(static_cast<std::uint32_t>(m_values.size())),
           m_metadata(std::move(metadata))
     {
+        m_norm = Distance::Magnitude(*this);
     }
 
     float Vector::GetValue(std::size_t index) const

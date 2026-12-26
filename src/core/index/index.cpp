@@ -14,7 +14,7 @@ namespace vortex::index {
         // Only cosine needs the query's length, and only cosine breaks on a zero query.
         float queryNorm = 0.0f;
         if (m_metric == MetricType::Cosine) {
-            queryNorm = core::Distance::Magnitude(query);    // once per search
+            queryNorm = query.m_norm;
             if (queryNorm == 0.0f)
                 throw std::invalid_argument("Query cannot be a zero vector");
         }
@@ -56,7 +56,7 @@ namespace vortex::index {
         std::vector<core::SearchResult> result;
         result.reserve(pq.size());
         while (!pq.empty()) {
-            result.push_back(pq.top());
+            result.push_back({ pq.top().id, FinalScore(pq.top().score) });
             pq.pop();
         }
         std::reverse(result.begin(), result.end());          // best first

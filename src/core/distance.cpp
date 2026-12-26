@@ -8,15 +8,8 @@ namespace vortex::core::Distance {
         if (vector1.m_dimension != vector2.m_dimension) 
             throw std::invalid_argument("Vector dimension mismatch");
 
-        float totalSum = 0.0f;
-        for (std::size_t i = 0; i < vector1.m_values.size(); i++) {
-            float x1 = vector1.m_values[i];
-            float x2 = vector2.m_values[i];
-            float diff = x2 - x1;
-            totalSum += diff * diff;
-        }
-
-        return std::sqrt(totalSum);
+        return std::sqrt(SquaredEuclideanUnchecked(
+            vector1.m_values.data(), vector2.m_values.data(), vector1.m_values.size()));
     }
 
     float CosineSimilarity(const Vector& vector1, const Vector& vector2) 
@@ -39,15 +32,26 @@ namespace vortex::core::Distance {
         if (vector1.m_dimension != vector2.m_dimension) 
             throw std::invalid_argument("Vector dimension mismatch");
 
-        float totalProduct = 0;
-        for (std::size_t i = 0; i < vector1.m_values.size(); i++) 
-        {
-            float x1 = vector1.m_values[i];
-            float x2 = vector2.m_values[i];
-            totalProduct += x1 * x2;
-        }
+        return DotUnchecked(
+            vector1.m_values.data(), vector2.m_values.data(), vector1.m_values.size());
+    }
 
-        return totalProduct;
+    float DotUnchecked(const float* a, const float* b, std::size_t n)
+    {
+        float total = 0.0f;
+        for (std::size_t i = 0; i < n; ++i)
+            total += a[i] * b[i];
+        return total;
+    }
+
+    float SquaredEuclideanUnchecked(const float* a, const float* b, std::size_t n)
+    {
+        float total = 0.0f;
+        for (std::size_t i = 0; i < n; ++i) {
+            const float diff = a[i] - b[i];
+            total += diff * diff;
+        }
+        return total;
     }
 
     float Magnitude(const Vector& vector)
