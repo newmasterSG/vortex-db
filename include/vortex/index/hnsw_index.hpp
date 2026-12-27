@@ -21,8 +21,10 @@ namespace vortex::index {
             HnswConfig   m_config;
             double       m_levelMult;        // 1 / ln(M), set in the constructor
             std::uint32_t RandomLevel();
+            // Inserting a vector takes two steps: AddNode creates its node (with a random
+            // level, no links), then Connect links that node into the graph.
             std::uint32_t AddNode(std::uint32_t slot);
-            void Insert(const core::Collection& data, std::uint32_t slot);
+            void Connect(const core::Collection& data, std::uint32_t nodeIdx);
             float ScoreNode(const core::Collection& data, const core::Vector& query, std::uint32_t nodeIdx, float queryNorm) const;
             const core::Vector& VectorOf(const core::Collection& data, std::uint32_t nodeIdx) const;
             std::uint32_t GreedySearch(const core::Collection& data, const core::Vector& query, float queryNorm,
@@ -32,7 +34,7 @@ namespace vortex::index {
             //   live, scorable nodes that match the filter take a place in the result, so `ef`
             //   eligible results are found even when the nearest nodes are deleted or don't
             //   match (same approach as hnswlib). They still serve as bridges.
-            // resultFilter == nullptr (Insert): any node may be returned; deleted nodes are
+            // resultFilter == nullptr (Connect): any node may be returned; deleted nodes are
             //   still valid neighbors and keep the graph connected.
             std::vector<Candidate> BeamSearch(const core::Collection& data, const core::Vector& query, float queryNorm,
                                   std::uint32_t start, std::uint32_t level,

@@ -68,7 +68,22 @@ namespace vortex::index {
 
         for (std::size_t slot = 0; slot < collection.SlotCount(); ++slot)
             if (!collection.IsDeleted(slot))
-                Insert(collection, static_cast<std::uint32_t>(slot));
+                AddNode(static_cast<std::uint32_t>(slot));
+
+        if (m_nodes.empty())
+            return;
+
+        // All nodes exist now, so m_nodes doesn't grow or move while they are connected.
+        // The highest node goes first: it becomes the entry point, and since no other
+        // node is higher, the entry point stays the same for the whole build.
+        const auto highest = std::max_element(m_nodes.begin(), m_nodes.end(),
+            [](const HnswNode& a, const HnswNode& b) { return a.GetLevel() < b.GetLevel(); });
+        const auto first = static_cast<std::uint32_t>(highest - m_nodes.begin());
+
+        Connect(collection, first);
+        for (std::uint32_t nodeIdx = 0; nodeIdx < m_nodes.size(); ++nodeIdx)
+            if (nodeIdx != first)
+                Connect(collection, nodeIdx);
     }
 
     std::vector<core::SearchResult> HnswIndex::Search(
@@ -141,7 +156,7 @@ namespace vortex::index {
     float HnswIndex::ScoreNode(const core::Collection& data, const core::Vector& query, std::uint32_t nodeIdx, float queryNorm) const {
         auto s = Score(query, VectorOf(data, nodeIdx), queryNorm);
         // Unscorable = "infinitely far". NaN (e.g. a zero query vector under cosine
-        // during Insert) is treated the same, so sorting and comparisons stay valid.
+        // during Connect) is treated the same, so sorting and comparisons stay valid.
         if (!s || std::isnan(*s))
             return -std::numeric_limits<float>::infinity();
         return *s;
@@ -237,7 +252,7 @@ namespace vortex::index {
         // May this node be returned? In a query: only live, scorable, matching nodes.
         const bool filtering = resultFilter != nullptr && !resultFilter->IsAll();
         auto eligible = [&](const Candidate& c) {
-            if (resultFilter == nullptr) return true;      // Insert: any node
+            if (resultFilter == nullptr) return true;      // Connect: any node
             if (c.score == -std::numeric_limits<float>::infinity()) return false;
             const std::uint32_t slot = m_nodes[c.nodeIdx].GetVectorId();
             if (data.IsDeleted(slot)) return false;
@@ -297,11 +312,10 @@ namespace vortex::index {
         if (data.IsDeleted(slot))
             return;   // a tombstone has nothing to index
 
-        Insert(data, slot);
+        Connect(data, AddNode(slot));
     }
 
-    void HnswIndex::Insert(const core::Collection& data, std::uint32_t slot) {
-        const std::uint32_t nodeIdx = AddNode(slot);
+    void HnswIndex::Connect(const core::Collection& data, std::uint32_t nodeIdx) {
         const std::uint32_t level = m_nodes[nodeIdx].GetLevel();
         
         // First node: nothing to connect to, it is the graph.
@@ -320,26 +334,34 @@ namespace vortex::index {
             start = GreedySearch(data, query, queryNorm, start, l);
 
 
-        // Connect on every layer the node shares with the graph, top to 0.
+        // 1. Choose the links on every layer the node shares with the graph, top to 0.
+        //    Nothing in the graph changes yet, so the node can't find itself.
         const std::uint32_t topLayer = std::min(level, m_maxLevel);
+        std::vector<std::vector<std::uint32_t>> links(topLayer + 1);   // links[layer]
         for (std::int64_t l = topLayer; l >= 0; l--) {
             const auto layer = static_cast<std::uint32_t>(l);
-            const std::size_t maxLinks = (layer == 0) ? 2 * m_config.M : m_config.M;
+            const std::vector<Candidate> candidates = BeamSearch(data, query, queryNorm, start, layer, m_config.efConstruction, /*resultFilter*/ nullptr);
+            links[layer] = SelectNeighbors(data, candidates, m_config.M);
+            start = candidates[0].nodeIdx;
+        }
 
-            std::vector<Candidate> candidates = BeamSearch(data, query, queryNorm, start, layer, m_config.efConstruction, /*resultFilter*/ nullptr);
-            // The new node has no incoming links on this layer yet, so it is never a candidate.
-            for (const std::uint32_t other : SelectNeighbors(data, candidates, m_config.M)) {
-                m_nodes[nodeIdx].AddNeighbor(layer, other); // new to other
-                m_nodes[other].AddNeighbor(layer, nodeIdx); // other to new
+        // 2. Links from the new node. It is still invisible: nobody links to it.
+        for (std::uint32_t layer = 0; layer <= topLayer; ++layer)
+            m_nodes[nodeIdx].SetNeighbors(layer, links[layer]);
+
+        // 3. Links to the new node, bottom to top: whoever reaches it on some layer
+        //    can always continue on the layers below.
+        for (std::uint32_t layer = 0; layer <= topLayer; ++layer) {
+            const std::size_t maxLinks = (layer == 0) ? 2 * m_config.M : m_config.M;
+            for (const std::uint32_t other : links[layer]) {
+                m_nodes[other].AddNeighbor(layer, nodeIdx);
 
                 // If `other` now has too many links, choose again which ones to keep.
                 // A close new node can replace a far old link this way.
                 if (m_nodes[other].GetNeighbors(layer).size() > maxLinks)
                     Prune(data, other, layer, maxLinks);
             }
-            start = candidates[0].nodeIdx; 
         }
-      
 
         // Only now, with the node linked, may it become the entry point.
         if (level > m_maxLevel) {
