@@ -41,7 +41,12 @@ namespace vortex::index {
             // A filter matching at most this many vectors is answered by exact search:
             // walking the graph to find so few would visit most of it anyway.
             std::size_t ExactSearchLimit(std::size_t ef) const { return ef * 20; }
-            // Keeps only the `maxLinks` neighbors closest to `nodeIdx` on `layer`.
+            // Picks up to `maxCount` neighbors for a node (HNSW paper, Algorithm 4).
+            // `candidates`: scored against that node, best first, without the node itself.
+            // Prefers neighbors in different directions over several from the same cluster.
+            std::vector<std::uint32_t> SelectNeighbors(const core::Collection& data,
+                                  const std::vector<Candidate>& candidates, std::size_t maxCount) const;
+            // Cuts the neighbor list of `nodeIdx` on `layer` down to `maxLinks`, using SelectNeighbors.
             void Prune(const core::Collection& data, std::uint32_t nodeIdx, std::uint32_t layer, std::size_t maxLinks);
         public:
             explicit HnswIndex(MetricType type, HnswConfig config = {})

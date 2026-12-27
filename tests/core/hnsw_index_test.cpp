@@ -153,6 +153,40 @@ TEST(HnswIndexSearchTest, SkipsZeroVectorsUnderCosine) {
 
 // ---------- Metrics ----------
 
+// Clusters far apart, added one after another. If nodes only link to their closest
+// neighbors, all links stay inside a cluster and the other clusters get cut off.
+TEST(HnswIndexGraphTest, FindsEveryClusterWhenClustersAreFarApart) {
+    constexpr int kClusters = 20, kPerCluster = 100, kDimension = 8;
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> center(-100.0f, 100.0f);
+    std::normal_distribution<float> noise(0.0f, 0.5f);
+
+    Collection c({.name = "test", .dimension = kDimension});
+    std::vector<Vector> centers;
+    for (int cluster = 0; cluster < kClusters; ++cluster) {
+        std::vector<float> middle(kDimension);
+        for (float& x : middle) x = center(rng);
+        for (int i = 0; i < kPerCluster; ++i) {
+            std::vector<float> values = middle;
+            for (float& x : values) x += noise(rng);
+            c.AddVector(Vector(cluster * kPerCluster + i, values));
+        }
+        centers.emplace_back(0, middle);
+    }
+
+    HnswIndex index(MetricType::Euclidean, HnswConfig{.M = 8, .efConstruction = 100, .efSearch = 20});
+    index.Build(c);
+
+    int found = 0;
+    for (int cluster = 0; cluster < kClusters; ++cluster) {
+        const auto results = index.Search(c, centers[cluster], 1);
+        ASSERT_EQ(results.size(), 1u);
+        if (results[0].id / kPerCluster == static_cast<std::uint64_t>(cluster))
+            ++found;
+    }
+    EXPECT_EQ(found, kClusters);
+}
+
 // Ranking uses squared distances inside; users must still get the real one.
 TEST(HnswIndexMetricTest, EuclideanScoreIsNegativeDistanceInBothIndexes) {
     Collection c({.name = "test", .dimension = 2});

@@ -113,6 +113,33 @@ namespace vortex::index {
         return *s;
     }
 
+    std::vector<std::uint32_t> HnswIndex::SelectNeighbors(const core::Collection& data,
+                                  const std::vector<Candidate>& candidates, std::size_t maxCount) const
+    {
+        std::vector<std::uint32_t> kept;
+        std::vector<std::uint32_t> skipped;
+        kept.reserve(std::min(maxCount, candidates.size()));
+
+        for (const Candidate& c : candidates) {
+            if (kept.size() == maxCount)
+                break;
+
+            // Closer to a kept neighbor than to the node itself? Then it can be
+            // reached through that neighbor, and the link is better spent elsewhere.
+            const core::Vector& vector = VectorOf(data, c.nodeIdx);
+            const bool reachable = std::any_of(kept.begin(), kept.end(), [&](std::uint32_t k) {
+                return ScoreNode(data, vector, k, vector.m_norm) >= c.score;
+            });
+            (reachable ? skipped : kept).push_back(c.nodeIdx);
+        }
+
+        // Places left: fill them with the closest skipped ones, so no node is short of links.
+        for (std::size_t i = 0; i < skipped.size() && kept.size() < maxCount; ++i)
+            kept.push_back(skipped[i]);
+
+        return kept;
+    }
+
     void HnswIndex::Prune(const core::Collection& data, std::uint32_t nodeIdx, std::uint32_t layer, std::size_t maxLinks) {
         // Score every neighbor against THIS node's vector (not the newly inserted one).
         const core::Vector& base = VectorOf(data, nodeIdx);
@@ -122,7 +149,7 @@ namespace vortex::index {
         for (std::uint32_t n : m_nodes[nodeIdx].GetNeighbors(layer))
             scored.push_back({ ScoreNode(data, base, n, baseNorm), n });
 
-        // Closest first, then keep the best maxLinks.
+        // Closest first, as SelectNeighbors expects.
         std::sort(scored.begin(), scored.end(),
                   [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
 
@@ -130,15 +157,7 @@ namespace vortex::index {
         // search only follows a node's own outgoing list). Removing those backlinks
         // could leave nodes with too few links and make them unreachable.
         // Same behaviour as the HNSW paper and hnswlib.
-        if (scored.size() > maxLinks)
-            scored.resize(maxLinks);
-
-        std::vector<std::uint32_t> kept;
-        kept.reserve(scored.size());
-        for (const Candidate& c : scored)
-            kept.push_back(c.nodeIdx);
-
-        m_nodes[nodeIdx].SetNeighbors(layer, std::move(kept));
+        m_nodes[nodeIdx].SetNeighbors(layer, SelectNeighbors(data, scored, maxLinks));
     }
 
     std::uint32_t HnswIndex::GreedySearch(const core::Collection& data, const core::Vector& query, float queryNorm,
@@ -270,13 +289,12 @@ namespace vortex::index {
             const std::size_t maxLinks = (layer == 0) ? 2 * m_config.M : m_config.M;
 
             std::vector<Candidate> candidates = BeamSearch(data, query, queryNorm, start, layer, m_config.efConstruction, /*resultFilter*/ nullptr);
-            for (std::size_t i = 0; i < candidates.size() && i < m_config.M; i++) {
-                const std::uint32_t other = candidates[i].nodeIdx; // node position, not vector id
-                if (other == nodeIdx) continue;  // both are node positions
+            // The new node has no incoming links on this layer yet, so it is never a candidate.
+            for (const std::uint32_t other : SelectNeighbors(data, candidates, m_config.M)) {
                 m_nodes[nodeIdx].AddNeighbor(layer, other); // new to other
                 m_nodes[other].AddNeighbor(layer, nodeIdx); // other to new
 
-                // If `other` now has too many links, keep only its closest ones.
+                // If `other` now has too many links, choose again which ones to keep.
                 // A close new node can replace a far old link this way.
                 if (m_nodes[other].GetNeighbors(layer).size() > maxLinks)
                     Prune(data, other, layer, maxLinks);
