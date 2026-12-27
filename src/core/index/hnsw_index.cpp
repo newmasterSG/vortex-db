@@ -11,6 +11,40 @@
 
 namespace vortex::index {
     namespace io = vortex::storage::io;
+
+    namespace {
+        // Remembers which nodes one BeamSearch has already seen. Made to be reused:
+        // Reset clears only what the previous search marked, not the whole index.
+        class VisitedList {
+        public:
+            // Call before every search. Clearing here rather than at the end means that
+            // a search stopped by an exception can't leave old marks behind.
+            void Reset(std::size_t nodeCount) {
+                for (const std::uint32_t n : m_marked)
+                    m_bits[n / 64] = 0;
+                m_marked.clear();
+
+                const std::size_t words = (nodeCount + 63) / 64;
+                if (m_bits.size() < words)
+                    m_bits.resize(words, 0);
+            }
+
+            // Marks the node. Returns false if it was already marked.
+            bool Mark(std::uint32_t node) {
+                const std::uint64_t bit = std::uint64_t{1} << (node % 64);
+                if (m_bits[node / 64] & bit)
+                    return false;
+                m_marked.push_back(node);
+                m_bits[node / 64] |= bit;
+                return true;
+            }
+
+        private:
+            std::vector<std::uint64_t> m_bits;     // one bit per node
+            std::vector<std::uint32_t> m_marked;   // the nodes whose bit is set
+        };
+    }
+
     std::uint32_t HnswIndex::RandomLevel() {
         std::uniform_real_distribution<double> dist(0.0, 1.0);
         double r = dist(m_rng);
@@ -193,7 +227,12 @@ namespace vortex::index {
         // best:    the result so far, worst on top so it can be dropped. Only eligible nodes.
         std::priority_queue<Candidate, std::vector<Candidate>, decltype(bestOnTop)>  toVisit(bestOnTop);
         std::priority_queue<Candidate, std::vector<Candidate>, decltype(worstOnTop)> best(worstOnTop);
-        std::vector<bool> visited(m_nodes.size(), false);
+
+        // One list per thread, so searches running at the same time never share it.
+        // Indexes on the same thread do share it, which is fine: Reset starts it clean.
+        thread_local VisitedList threadList;
+        VisitedList& visited = threadList;   // look up the thread's copy only once
+        visited.Reset(m_nodes.size());
 
         // May this node be returned? In a query: only live, scorable, matching nodes.
         const bool filtering = resultFilter != nullptr && !resultFilter->IsAll();
@@ -209,7 +248,7 @@ namespace vortex::index {
         toVisit.push(first);
         if (eligible(first))
             best.push(first);
-        visited[start] = true;
+        visited.Mark(start);
 
         while (!toVisit.empty()) {
             const Candidate cur = toVisit.top();
@@ -221,8 +260,7 @@ namespace vortex::index {
                 break;
 
             for (std::uint32_t n : m_nodes[cur.nodeIdx].GetNeighbors(level)) {
-                if (visited[n]) continue;
-                visited[n] = true;
+                if (!visited.Mark(n)) continue;          // seen before
 
                 const Candidate next{ ScoreNode(data, query, n, queryNorm), n };
                 if (best.size() < ef || next.score > best.top().score) {

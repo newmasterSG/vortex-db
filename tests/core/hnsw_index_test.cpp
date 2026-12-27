@@ -4,6 +4,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 #include "vortex/core/collection.hpp"
@@ -185,6 +186,47 @@ TEST(HnswIndexGraphTest, FindsEveryClusterWhenClustersAreFarApart) {
             ++found;
     }
     EXPECT_EQ(found, kClusters);
+}
+
+// Searches reuse a per-thread visited list. Switching between indexes of different
+// sizes, or searching from several threads, must not change any result.
+TEST(HnswIndexGraphTest, ReusedVisitedListDoesNotChangeResults) {
+    Collection small({.name = "small", .dimension = 8});
+    Collection large({.name = "large", .dimension = 8});
+    FillRandom(small, 70, 8, 1);
+    FillRandom(large, 1500, 8, 2);
+    HnswIndex smallIndex(MetricType::Euclidean);
+    HnswIndex largeIndex(MetricType::Euclidean);
+    smallIndex.Build(small);
+    largeIndex.Build(large);
+
+    std::mt19937 rng(3);
+    std::vector<Vector> queries;
+    for (int i = 0; i < 50; ++i) queries.push_back(RandomQuery(8, rng));
+
+    auto ids = [](const std::vector<SearchResult>& results) {
+        std::vector<std::uint64_t> out;
+        for (const auto& r : results) out.push_back(r.id);
+        return out;
+    };
+    // Expected: every search on a new thread, so with a brand-new visited list.
+    std::vector<std::vector<std::uint64_t>> expectedSmall(queries.size()), expectedLarge(queries.size());
+    for (std::size_t i = 0; i < queries.size(); ++i) {
+        std::thread([&] { expectedSmall[i] = ids(smallIndex.Search(small, queries[i], 10)); }).join();
+        std::thread([&] { expectedLarge[i] = ids(largeIndex.Search(large, queries[i], 10)); }).join();
+    }
+
+    std::vector<int> wrong(4, 0);
+    std::vector<std::thread> threads;
+    for (std::size_t t = 0; t < wrong.size(); ++t)
+        threads.emplace_back([&, t] {
+            for (std::size_t i = 0; i < queries.size(); ++i) {
+                if (ids(largeIndex.Search(large, queries[i], 10)) != expectedLarge[i]) ++wrong[t];
+                if (ids(smallIndex.Search(small, queries[i], 10)) != expectedSmall[i]) ++wrong[t];
+            }
+        });
+    for (auto& t : threads) t.join();
+    EXPECT_EQ(wrong, std::vector<int>(4, 0));
 }
 
 // Ranking uses squared distances inside; users must still get the real one.
