@@ -1,5 +1,6 @@
 add_library(vortex_core
     core/collection.cpp
+    core/cpu_features.cpp
     core/distance.cpp
     core/vector.cpp
     core/filter.cpp
