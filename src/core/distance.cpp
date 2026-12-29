@@ -1,14 +1,24 @@
 #include "vortex/core/distance.hpp"
 #include <stdexcept>
-#include <immintrin.h>
 #include <cmath>
 #include "vortex/core/cpu_features.hpp"
+
+// AVX2 exists only on x64 CPUs; elsewhere (ARM) the plain loops are used.
+#if defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))
+    #define VORTEX_X64
+    #include <immintrin.h>
+#endif
+
+// GCC and Clang allow AVX2 only in functions marked for it. MSVC needs no mark.
+#if defined(__GNUC__)
+    #define VORTEX_TARGET_AVX2 __attribute__((target("avx2")))
+#else
+    #define VORTEX_TARGET_AVX2
+#endif
 
 namespace vortex::core::Distance {
     // Used only inside this file.
     namespace {
-        const bool kHasAvx2 = CpuHasAvx2();
-
         // Plain loops, one float at a time: they work on every CPU.
         float DotScalar(const float* a, const float* b, std::size_t n)
         {
@@ -18,6 +28,20 @@ namespace vortex::core::Distance {
             return total;
         }
 
+        float SquaredEuclideanScalar(const float* a, const float* b, std::size_t n)
+        {
+            float total = 0.0f;
+            for (std::size_t i = 0; i < n; ++i) {
+                const float diff = a[i] - b[i];
+                total += diff * diff;
+            }
+            return total;
+        }
+
+#ifdef VORTEX_X64
+        const bool kHasAvx2 = CpuHasAvx2();
+
+        VORTEX_TARGET_AVX2
         float DotAvx2(const float* a, const float* b, std::size_t n)
         {
             // Main loop: 8 floats per step
@@ -42,16 +66,7 @@ namespace vortex::core::Distance {
             return total;
         }
 
-        float SquaredEuclideanScalar(const float* a, const float* b, std::size_t n)
-        {
-            float total = 0.0f;
-            for (std::size_t i = 0; i < n; ++i) {
-                const float diff = a[i] - b[i];
-                total += diff * diff;
-            }
-            return total;
-        }
-
+        VORTEX_TARGET_AVX2
         float SquaredEuclideanAvx2(const float* a, const float* b, std::size_t n)
         {
             __m256 sum = _mm256_setzero_ps();
@@ -75,6 +90,7 @@ namespace vortex::core::Distance {
             }
             return total;
         }
+#endif
     }
 
     float Euclidean(const Vector& vector1, const Vector& vector2)
@@ -112,12 +128,20 @@ namespace vortex::core::Distance {
 
     float DotUnchecked(const float* a, const float* b, std::size_t n)
     {
-        return kHasAvx2 ? DotAvx2(a, b, n) : DotScalar(a, b, n);
+#ifdef VORTEX_X64
+        if (kHasAvx2)
+            return DotAvx2(a, b, n);
+#endif
+        return DotScalar(a, b, n);
     }
 
     float SquaredEuclideanUnchecked(const float* a, const float* b, std::size_t n)
     {
-       return kHasAvx2 ? SquaredEuclideanAvx2(a, b, n) : SquaredEuclideanScalar(a, b, n);
+#ifdef VORTEX_X64
+        if (kHasAvx2)
+            return SquaredEuclideanAvx2(a, b, n);
+#endif
+        return SquaredEuclideanScalar(a, b, n);
     }
 
     float Magnitude(const Vector& vector)

@@ -21,6 +21,10 @@ add_library(vortex_core
 
 add_library(vortex::core ALIAS vortex_core)
 
+# HNSW builds with several threads; on Linux that needs the pthread library.
+find_package(Threads REQUIRED)
+target_link_libraries(vortex_core PUBLIC Threads::Threads)
+
 target_include_directories(vortex_core
     PUBLIC
         ${PROJECT_SOURCE_DIR}/include

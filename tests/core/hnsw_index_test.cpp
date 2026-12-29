@@ -188,6 +188,39 @@ TEST(HnswIndexGraphTest, FindsEveryClusterWhenClustersAreFarApart) {
     EXPECT_EQ(found, kClusters);
 }
 
+// Several threads change the graph at once: it must be as good as a one-thread build.
+TEST(HnswIndexGraphTest, ParallelBuildFindsTheSameNeighborsAsExactSearch) {
+    for (const MetricType metric : {MetricType::Euclidean, MetricType::Cosine}) {
+        Collection c({.name = "test", .dimension = 16, .indexType = vortex::index::IndexType::BruteForce});
+        FillRandom(c, 4000, 16, 11);
+        HnswIndex index(metric, HnswConfig{.efSearch = 200, .buildThreads = 8});
+        index.Build(c);
+        const BruteForceIndex exact(metric);
+
+        std::mt19937 rng(12);
+        int hits = 0;
+        for (int i = 0; i < 50; ++i) {
+            const Vector query = RandomQuery(16, rng);
+            std::set<std::uint64_t> truth;
+            for (const auto& r : exact.Search(c, query, 10)) truth.insert(r.id);
+            for (const auto& r : index.Search(c, query, 10)) hits += static_cast<int>(truth.count(r.id));
+        }
+        EXPECT_GE(hits, 490);   // of 500
+    }
+}
+
+TEST(HnswIndexGraphTest, OneBuildThreadGivesTheSameGraphEveryTime) {
+    Collection c({.name = "test", .dimension = 8, .indexType = vortex::index::IndexType::BruteForce});
+    FillRandom(c, 2000, 8, 13);
+    std::ostringstream first, second;
+    for (std::ostringstream* out : {&first, &second}) {
+        HnswIndex index(MetricType::Euclidean, HnswConfig{.buildThreads = 1});
+        index.Build(c);
+        index.Save(*out);
+    }
+    EXPECT_EQ(first.str(), second.str());
+}
+
 // Searches reuse a per-thread visited list. Switching between indexes of different
 // sizes, or searching from several threads, must not change any result.
 TEST(HnswIndexGraphTest, ReusedVisitedListDoesNotChangeResults) {

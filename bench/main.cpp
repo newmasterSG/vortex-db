@@ -136,6 +136,7 @@ Options Parse(int argc, char** argv) {
         else if (key == "--queries") o.queries = number();
         else if (key == "--m")       o.hnsw.M = number();
         else if (key == "--efc")     o.hnsw.efConstruction = number();
+        else if (key == "--threads") o.hnsw.buildThreads = number();
         else if (key == "--base")    o.baseFile = value;
         else if (key == "--query")   o.queryFile = value;
         else if (key == "--metric") {

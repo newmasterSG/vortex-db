@@ -3,8 +3,13 @@
 #include "vortex/core/distance.hpp"
 #include <limits>
 #include <queue>
+#include <system_error>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <exception>
+#include <mutex>
+#include <thread>
 #include <utility>
 #include "vortex/core/collection.hpp"
 #include "vortex/storage/binary_io.hpp"
@@ -81,9 +86,74 @@ namespace vortex::index {
         const auto first = static_cast<std::uint32_t>(highest - m_nodes.begin());
 
         Connect(collection, first);
-        for (std::uint32_t nodeIdx = 0; nodeIdx < m_nodes.size(); ++nodeIdx)
-            if (nodeIdx != first)
-                Connect(collection, nodeIdx);
+        ConnectAll(collection, first);
+    }
+
+    void HnswIndex::ConnectAll(const core::Collection& data, std::uint32_t first) {
+        // Nodes connected at the same moment don't see each other. In a tiny graph that
+        // would hurt, so one thread connects the first ones.
+        constexpr std::size_t kSerialNodes = 1000;
+
+        const std::size_t count = m_nodes.size();
+        const std::size_t threadCount = m_config.buildThreads != 0
+            ? m_config.buildThreads
+            : std::max(1u, std::thread::hardware_concurrency());   // it may return 0 = unknown
+
+        const std::size_t serialEnd = threadCount == 1 ? count : std::min(count, kSerialNodes);
+        for (std::size_t i = 0; i < serialEnd; ++i)
+            if (i != first)
+                Connect(data, static_cast<std::uint32_t>(i));
+        if (serialEnd == count)
+            return;
+
+        NodeLocks locks(count);
+        std::atomic<std::size_t> next { serialEnd };
+        std::exception_ptr error;
+        std::mutex errorLock;
+
+        auto work = [&] {
+            try {
+                // next++ gives every thread a different node.
+                for (std::size_t i = next++; i < count; i = next++)
+                    if (i != first)
+                        Connect(data, static_cast<std::uint32_t>(i), &locks);
+            } catch (...) {
+                // An exception leaving a thread would end the program: keep the first one
+                // for the caller, and leave no nodes for the other threads.
+                const std::lock_guard guard(errorLock);
+                if (!error)
+                    error = std::current_exception();
+                next = count;
+            }
+        };
+
+        {
+            std::vector<std::jthread> threads;
+            const std::size_t helpers = std::min(threadCount, count - serialEnd) - 1;
+            threads.reserve(helpers);
+            try {
+                for (std::size_t t = 0; t < helpers; ++t)
+                    threads.emplace_back(work);
+            } catch (const std::system_error&) {
+                // The OS gave us fewer threads than we asked for: go on with those.
+            }
+            work();   // this thread helps too
+        }             // leaving the block waits for the threads
+
+        if (error)
+            std::rethrow_exception(error);
+    }
+
+    const std::vector<std::uint32_t>& HnswIndex::ReadNeighbors(std::uint32_t nodeIdx, std::uint32_t level,
+                                      std::vector<std::uint32_t>& buffer, NodeLocks* locks) const
+    {
+        const std::vector<std::uint32_t>& neighbors = m_nodes[nodeIdx].GetNeighbors(level);
+        if (locks == nullptr)
+            return neighbors;
+
+        const std::lock_guard guard((*locks)[nodeIdx]);
+        buffer = neighbors;
+        return buffer;
     }
 
     std::vector<core::SearchResult> HnswIndex::Search(
@@ -210,15 +280,16 @@ namespace vortex::index {
     }
 
     std::uint32_t HnswIndex::GreedySearch(const core::Collection& data, const core::Vector& query, float queryNorm,
-                                      std::uint32_t start, std::uint32_t level) const 
+                                      std::uint32_t start, std::uint32_t level, NodeLocks* locks) const
     {
+        std::vector<std::uint32_t> buffer;
         std::uint32_t current = start;        
         float beatScore = ScoreNode(data, query, current, queryNorm);       
         
         bool improved = true;
         while (improved) {
             improved = false;
-            for (std::uint32_t n : m_nodes[current].GetNeighbors(level)) {
+            for (std::uint32_t n : ReadNeighbors(current, level, buffer, locks)) {
                 float s = ScoreNode(data, query, n, queryNorm);
                 if (s > beatScore) {
                     beatScore = s;
@@ -233,8 +304,9 @@ namespace vortex::index {
 
     std::vector<Candidate> HnswIndex::BeamSearch(const core::Collection& data, const core::Vector& query, float queryNorm,
                                   std::uint32_t start, std::uint32_t level,
-                                  std::size_t ef, const core::Filter* resultFilter) const
+                                  std::size_t ef, const core::Filter* resultFilter, NodeLocks* locks) const
     {
+        std::vector<std::uint32_t> buffer;
         auto bestOnTop  = [](const Candidate& a, const Candidate& b) { return a.score < b.score; };
         auto worstOnTop = [](const Candidate& a, const Candidate& b) { return a.score > b.score; };
 
@@ -274,7 +346,7 @@ namespace vortex::index {
             if (best.size() >= ef && cur.score < best.top().score)
                 break;
 
-            for (std::uint32_t n : m_nodes[cur.nodeIdx].GetNeighbors(level)) {
+            for (std::uint32_t n : ReadNeighbors(cur.nodeIdx, level, buffer, locks)) {
                 if (!visited.Mark(n)) continue;          // seen before
 
                 const Candidate next{ ScoreNode(data, query, n, queryNorm), n };
@@ -315,7 +387,7 @@ namespace vortex::index {
         Connect(data, AddNode(slot));
     }
 
-    void HnswIndex::Connect(const core::Collection& data, std::uint32_t nodeIdx) {
+    void HnswIndex::Connect(const core::Collection& data, std::uint32_t nodeIdx, NodeLocks* locks) {
         const std::uint32_t level = m_nodes[nodeIdx].GetLevel();
         
         // First node: nothing to connect to, it is the graph.
@@ -331,8 +403,7 @@ namespace vortex::index {
         // GREEDY SEARCH 
         std::uint32_t start = *m_entryPoint;
         for (std::uint32_t l = m_maxLevel; l > level; --l)
-            start = GreedySearch(data, query, queryNorm, start, l);
-
+            start = GreedySearch(data, query, queryNorm, start, l, locks);
 
         // 1. Choose the links on every layer the node shares with the graph, top to 0.
         //    Nothing in the graph changes yet, so the node can't find itself.
@@ -340,12 +411,13 @@ namespace vortex::index {
         std::vector<std::vector<std::uint32_t>> links(topLayer + 1);   // links[layer]
         for (std::int64_t l = topLayer; l >= 0; l--) {
             const auto layer = static_cast<std::uint32_t>(l);
-            const std::vector<Candidate> candidates = BeamSearch(data, query, queryNorm, start, layer, m_config.efConstruction, /*resultFilter*/ nullptr);
+            const std::vector<Candidate> candidates = BeamSearch(data, query, queryNorm, start, layer, m_config.efConstruction, /*resultFilter*/ nullptr, locks);
             links[layer] = SelectNeighbors(data, candidates, m_config.M);
             start = candidates[0].nodeIdx;
         }
 
-        // 2. Links from the new node. It is still invisible: nobody links to it.
+        // 2. Links from the new node. It is still invisible: nobody links to it,
+        //    so this needs no lock.
         for (std::uint32_t layer = 0; layer <= topLayer; ++layer)
             m_nodes[nodeIdx].SetNeighbors(layer, links[layer]);
 
@@ -354,6 +426,10 @@ namespace vortex::index {
         for (std::uint32_t layer = 0; layer <= topLayer; ++layer) {
             const std::size_t maxLinks = (layer == 0) ? 2 * m_config.M : m_config.M;
             for (const std::uint32_t other : links[layer]) {
+                std::unique_lock<std::mutex> guard;
+                if (locks != nullptr)
+                    guard = std::unique_lock((*locks)[other]);
+
                 m_nodes[other].AddNeighbor(layer, nodeIdx);
 
                 // If `other` now has too many links, choose again which ones to keep.
@@ -364,6 +440,7 @@ namespace vortex::index {
         }
 
         // Only now, with the node linked, may it become the entry point.
+        // Never happens in a parallel build: Build connects the highest node first.
         if (level > m_maxLevel) {
             m_entryPoint = nodeIdx;
             m_maxLevel = level;
