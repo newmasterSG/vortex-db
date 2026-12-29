@@ -137,7 +137,7 @@ namespace vortex::storage {
             // Order: catalog first, then map. Never call a public method while holding
             // either: they aren't recursive, the thread would wait for itself.
             std::unique_ptr<std::mutex>        m_catalogMutex = std::make_unique<std::mutex>();
-            std::unique_ptr<std::shared_mutex> m_mapMutex     = std::make_unique<std::shared_mutex>();
+            std::unique_ptr<FairSharedMutex>   m_mapMutex     = std::make_unique<FairSharedMutex>();
             // Background maintenance (see MaintenanceLoop). It sleeps on m_wake until
             // the timer runs out, RequestMaintenance() is called, or a stop is requested.
             std::mutex                  m_wakeMutex;

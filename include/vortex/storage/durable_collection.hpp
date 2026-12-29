@@ -7,6 +7,7 @@
 #include <shared_mutex>
 #include <utility>
 #include <vortex/core/collection.hpp>
+#include <vortex/storage/fair_shared_mutex.hpp>
 #include <vortex/storage/wal.hpp>
 
 namespace vortex::storage {
@@ -132,7 +133,8 @@ namespace vortex::storage {
             //   Guards: m_wal, m_lastLsn, m_checkpointLsn, m_onMaintenanceDue.
             //
             // m_dataMutex: readers share it; a writer takes it exclusively only for
-            //   the short moment memory changes (apply, compact, close).
+            //   the short moment memory changes (apply, compact, close). Fair, so that
+            //   nonstop searches can't keep a writer waiting forever.
             //   Guards: m_collection, m_memoryBytes, m_closed.
             //
             // Writers may READ m_collection with only m_writeMutex: nobody else can
@@ -142,7 +144,7 @@ namespace vortex::storage {
             // it by value). Every public method locks ONCE; the private helpers below
             // expect the locks to be held already, so they never lock again (not recursive).
             std::unique_ptr<std::mutex>        m_writeMutex = std::make_unique<std::mutex>();
-            std::unique_ptr<std::shared_mutex> m_dataMutex  = std::make_unique<std::shared_mutex>();
+            std::unique_ptr<FairSharedMutex>   m_dataMutex  = std::make_unique<FairSharedMutex>();
 
             // Throws std::logic_error once Close() has run. Caller holds either lock.
             void EnsureOpen() const;

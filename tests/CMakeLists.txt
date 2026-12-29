@@ -25,6 +25,7 @@ add_executable(vortexdb_tests
     storage/durable_collection_test.cpp
     storage/crash_test.cpp
     storage/file_lock_test.cpp
+    storage/fair_shared_mutex_test.cpp
     storage/database_test.cpp
 )
 
