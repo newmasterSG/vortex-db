@@ -19,5 +19,10 @@ namespace vortex::index {
         // With more than one, the links depend on timing, so two builds of the same data
         // can differ slightly; 1 gives the same graph every time. Not saved to disk.
         std::size_t buildThreads = 0;
+
+        // Search with small rounded copies of the vectors (see Sq8Codes), then compare
+        // the best candidates again exactly. The exact vectors stay in memory too, so this
+        // costs memory (dimension + 24 bytes per vector) and is only about speed.
+        bool sq8 = false;
     };
 }

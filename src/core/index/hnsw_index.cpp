@@ -75,6 +75,7 @@ namespace vortex::index {
             if (!collection.IsDeleted(slot))
                 AddNode(static_cast<std::uint32_t>(slot));
 
+        EncodeAll(collection);
         if (m_nodes.empty())
             return;
 
@@ -189,14 +190,25 @@ namespace vortex::index {
                 return ExactSearch(data, query, queryNorm, topK, filter);
         }
 
-        // Greedy descent
-        std::uint32_t start = *m_entryPoint;
-        for (std::uint32_t l = m_maxLevel; l > 0; --l)
-            start = GreedySearch(data, query, queryNorm, start, l);
+        std::vector<Candidate> candidates;
+        if (m_config.sq8) {
+            // Rounded copies pick the candidates; exact scores decide the final order.
+            // A few times topK is enough: rounding only swaps vectors that are almost
+            // equally close, so a true result is never far down the list.
+            constexpr std::size_t kRerankFactor = 4;
+            const std::vector<std::uint8_t> code = m_codes.Encode(query.m_values.data());
+            candidates = SearchGraph(data, [&](std::uint32_t n) { return m_codes.Score(m_metric, code, n); }, ef, filter);
 
-        // Beam search on layer 0. Deleted and non-matching nodes are walked through but
-        // never take a result place, so up to `ef` eligible results come back.
-        std::vector<Candidate> candidates = BeamSearch(data, query, queryNorm, start, 0, ef, &filter);
+            if (candidates.size() / kRerankFactor > topK)
+                candidates.resize(topK * kRerankFactor);
+            for (Candidate& c : candidates)
+                c.score = ScoreNode(data, query, c.nodeIdx, queryNorm);
+            std::sort(candidates.begin(), candidates.end(),
+                      [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
+        }
+        else {
+            candidates = SearchGraph(data, [&](std::uint32_t n) { return ScoreNode(data, query, n, queryNorm); }, ef, filter);
+        }
 
         std::vector<core::SearchResult> results;
         results.reserve(std::min(topK, candidates.size()));
@@ -217,6 +229,29 @@ namespace vortex::index {
         }
 
         return results; 
+    }
+
+    template <typename ScoreFn>
+    std::vector<Candidate> HnswIndex::SearchGraph(const core::Collection& data, const ScoreFn& score,
+                                  std::size_t ef, const core::Filter& filter) const
+    {
+        // Greedy descent
+        std::uint32_t start = *m_entryPoint;
+        for (std::uint32_t l = m_maxLevel; l > 0; --l)
+            start = GreedySearch(score, start, l);
+
+        // Beam search on layer 0. Deleted and non-matching nodes are walked through but
+        // never take a result place, so up to `ef` eligible results come back.
+        return BeamSearch(data, score, start, 0, ef, &filter);
+    }
+
+    void HnswIndex::EncodeAll(const core::Collection& data) {
+        if (!m_config.sq8)
+            return;
+        m_codes.Reset(data.GetDimension());
+        m_codes.Reserve(m_nodes.size());
+        for (std::uint32_t nodeIdx = 0; nodeIdx < m_nodes.size(); ++nodeIdx)
+            m_codes.Set(nodeIdx, VectorOf(data, nodeIdx).m_values.data());
     }
 
     const core::Vector& HnswIndex::VectorOf(const core::Collection& data, std::uint32_t nodeIdx) const {
@@ -279,18 +314,19 @@ namespace vortex::index {
         m_nodes[nodeIdx].SetNeighbors(layer, SelectNeighbors(data, scored, maxLinks));
     }
 
-    std::uint32_t HnswIndex::GreedySearch(const core::Collection& data, const core::Vector& query, float queryNorm,
+    template <typename ScoreFn>
+    std::uint32_t HnswIndex::GreedySearch(const ScoreFn& score,
                                       std::uint32_t start, std::uint32_t level, NodeLocks* locks) const
     {
         std::vector<std::uint32_t> buffer;
         std::uint32_t current = start;        
-        float beatScore = ScoreNode(data, query, current, queryNorm);       
+        float beatScore = score(current);       
         
         bool improved = true;
         while (improved) {
             improved = false;
             for (std::uint32_t n : ReadNeighbors(current, level, buffer, locks)) {
-                float s = ScoreNode(data, query, n, queryNorm);
+                float s = score(n);
                 if (s > beatScore) {
                     beatScore = s;
                     current = n;
@@ -302,7 +338,8 @@ namespace vortex::index {
         return current;
     }
 
-    std::vector<Candidate> HnswIndex::BeamSearch(const core::Collection& data, const core::Vector& query, float queryNorm,
+    template <typename ScoreFn>
+    std::vector<Candidate> HnswIndex::BeamSearch(const core::Collection& data, const ScoreFn& score,
                                   std::uint32_t start, std::uint32_t level,
                                   std::size_t ef, const core::Filter* resultFilter, NodeLocks* locks) const
     {
@@ -331,7 +368,7 @@ namespace vortex::index {
             return !filtering || resultFilter->Matches(data.GetVectors()[slot].m_metadata);
         };
 
-        const Candidate first{ ScoreNode(data, query, start, queryNorm), start };
+        const Candidate first{ score(start), start };
         toVisit.push(first);
         if (eligible(first))
             best.push(first);
@@ -349,7 +386,7 @@ namespace vortex::index {
             for (std::uint32_t n : ReadNeighbors(cur.nodeIdx, level, buffer, locks)) {
                 if (!visited.Mark(n)) continue;          // seen before
 
-                const Candidate next{ ScoreNode(data, query, n, queryNorm), n };
+                const Candidate next{ score(n), n };
                 if (best.size() < ef || next.score > best.top().score) {
                     toVisit.push(next);                  // always worth walking through
                     if (eligible(next)) {
@@ -384,7 +421,12 @@ namespace vortex::index {
         if (data.IsDeleted(slot))
             return;   // a tombstone has nothing to index
 
-        Connect(data, AddNode(slot));
+        const std::uint32_t nodeIdx = AddNode(slot);
+        if (m_config.sq8 && !m_codes.IsReset())
+            m_codes.Reset(data.GetDimension());          // Add without a Build before it
+        if (m_config.sq8)
+            m_codes.Set(nodeIdx, VectorOf(data, nodeIdx).m_values.data());
+        Connect(data, nodeIdx);
     }
 
     void HnswIndex::Connect(const core::Collection& data, std::uint32_t nodeIdx, NodeLocks* locks) {
@@ -399,11 +441,13 @@ namespace vortex::index {
 
         const core::Vector& query = VectorOf(data, nodeIdx);   
         const float queryNorm = query.m_norm;
+        // Always exact, also with SQ8: a better graph, and it's only built once.
+        const auto score = [&](std::uint32_t n) { return ScoreNode(data, query, n, queryNorm); };
 
         // GREEDY SEARCH 
         std::uint32_t start = *m_entryPoint;
         for (std::uint32_t l = m_maxLevel; l > level; --l)
-            start = GreedySearch(data, query, queryNorm, start, l, locks);
+            start = GreedySearch(score, start, l, locks);
 
         // 1. Choose the links on every layer the node shares with the graph, top to 0.
         //    Nothing in the graph changes yet, so the node can't find itself.
@@ -411,7 +455,7 @@ namespace vortex::index {
         std::vector<std::vector<std::uint32_t>> links(topLayer + 1);   // links[layer]
         for (std::int64_t l = topLayer; l >= 0; l--) {
             const auto layer = static_cast<std::uint32_t>(l);
-            const std::vector<Candidate> candidates = BeamSearch(data, query, queryNorm, start, layer, m_config.efConstruction, /*resultFilter*/ nullptr, locks);
+            const std::vector<Candidate> candidates = BeamSearch(data, score, start, layer, m_config.efConstruction, /*resultFilter*/ nullptr, locks);
             links[layer] = SelectNeighbors(data, candidates, m_config.M);
             start = candidates[0].nodeIdx;
         }
@@ -510,5 +554,6 @@ namespace vortex::index {
         m_entryPoint = nodeCount > 0 ? std::optional{entry} : std::nullopt;
         m_maxLevel = maxLevel;
         m_builtAtCompaction = data.GetCompactionCount();   
+        EncodeAll(data);      // not saved: quick to compute again from the vectors
     }
 }

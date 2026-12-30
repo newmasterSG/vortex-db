@@ -34,6 +34,7 @@ namespace vortex::storage {
         std::optional<std::size_t>       hnswM {};
         std::optional<std::size_t>       hnswEfConstruction {};
         std::optional<std::size_t>       hnswEfSearch {};
+        std::optional<bool>              hnswSq8 {};
     };
 
     // Settings for a whole database.
@@ -62,6 +63,7 @@ namespace vortex::storage {
     //   hnsw_m                   = 16                (at least 2)
     //   hnsw_ef_construction     = 200
     //   hnsw_ef_search           = 50
+    //   hnsw_sq8                 = off | on          (faster searches, more memory)
     void ApplyConfigFile(const std::filesystem::path& path, DatabaseOptions& options);
 
     // The full schema for collection `name`: the spec's values, defaults for the rest.

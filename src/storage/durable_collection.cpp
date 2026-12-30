@@ -2,6 +2,7 @@
 #include <vortex/storage/collection_storage.hpp>
 #include <vortex/storage/file_sync.hpp>
 #include <vortex/storage/fail_point.hpp>
+#include <vortex/index/sq8_codes.hpp>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -54,6 +55,8 @@ namespace vortex::storage {
         // Most nodes live only on layer 0, which holds up to 2 * M links of 4 bytes.
         if (schema.indexType == index::IndexType::Hnsw)
             bytes += kHnswNodeFixed + 2 * schema.hnsw.M * sizeof(std::uint32_t);
+        if (schema.indexType == index::IndexType::Hnsw && schema.hnsw.sq8)
+            bytes += index::Sq8Codes::BytesPerVector(schema.dimension);
 
         return bytes;
     }

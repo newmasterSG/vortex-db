@@ -15,6 +15,7 @@ add_executable(vortexdb_tests
     core/brute_force_index_test.cpp
     core/hnsw_node_test.cpp
     core/hnsw_index_test.cpp
+    core/sq8_test.cpp
     core/filter_test.cpp
     core/filtered_search_test.cpp
     storage/binary_io_test.cpp

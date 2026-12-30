@@ -3,6 +3,7 @@
 #include "vortex/index/hnsw_node.hpp"
 #include "vortex/index/hnsw_config.hpp"
 #include "vortex/index/beam_candidate.hpp"
+#include "vortex/index/sq8_codes.hpp"
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +22,7 @@ namespace vortex::index {
             std::mt19937 m_rng{42};          // fixed seed = the same levels in every build
             HnswConfig   m_config;
             double       m_levelMult;        // 1 / ln(M), set in the constructor
+            Sq8Codes     m_codes;            // one per node, by node position; empty unless m_config.sq8
 
             // One lock per node, guarding its neighbor lists while several threads build.
             // Passed as nullptr when only one thread changes the graph, and by queries.
@@ -40,7 +42,13 @@ namespace vortex::index {
                                       std::vector<std::uint32_t>& buffer, NodeLocks* locks) const;
             float ScoreNode(const core::Collection& data, const core::Vector& query, std::uint32_t nodeIdx, float queryNorm) const;
             const core::Vector& VectorOf(const core::Collection& data, std::uint32_t nodeIdx) const;
-            std::uint32_t GreedySearch(const core::Collection& data, const core::Vector& query, float queryNorm,
+            // Stores the SQ8 copies of all nodes. Does nothing unless m_config.sq8 is on.
+            void EncodeAll(const core::Collection& data);
+
+            // The searches below take `score`, a function (node position) -> float, higher =
+            // closer: exact (ScoreNode) or approximate (SQ8).
+            template <typename ScoreFn>
+            std::uint32_t GreedySearch(const ScoreFn& score,
                                       std::uint32_t start, std::uint32_t level, NodeLocks* locks = nullptr) const;
             // Beam search on one layer (HNSW paper, Algorithm 2). Returns up to `ef` nodes, best first.
             // resultFilter != nullptr (queries): every node may be walked through, but only
@@ -49,9 +57,15 @@ namespace vortex::index {
             //   match (same approach as hnswlib). They still serve as bridges.
             // resultFilter == nullptr (Connect): any node may be returned; deleted nodes are
             //   still valid neighbors and keep the graph connected.
-            std::vector<Candidate> BeamSearch(const core::Collection& data, const core::Vector& query, float queryNorm,
+            template <typename ScoreFn>
+            std::vector<Candidate> BeamSearch(const core::Collection& data, const ScoreFn& score,
                                   std::uint32_t start, std::uint32_t level,
                                   std::size_t ef, const core::Filter* resultFilter, NodeLocks* locks = nullptr) const;
+
+            // A whole query: from the entry point down to layer 0, then a beam search there.
+            template <typename ScoreFn>
+            std::vector<Candidate> SearchGraph(const core::Collection& data, const ScoreFn& score,
+                                  std::size_t ef, const core::Filter& filter) const;
 
             // A filter matching at most this many vectors is answered by exact search:
             // walking the graph to find so few would visit most of it anyway.

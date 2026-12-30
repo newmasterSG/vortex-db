@@ -136,6 +136,11 @@ Options Parse(int argc, char** argv) {
         else if (key == "--queries") o.queries = number();
         else if (key == "--m")       o.hnsw.M = number();
         else if (key == "--efc")     o.hnsw.efConstruction = number();
+        else if (key == "--sq8") {
+            if      (value == "on")  o.hnsw.sq8 = true;
+            else if (value == "off") o.hnsw.sq8 = false;
+            else throw std::invalid_argument("--sq8 must be on or off");
+        }
         else if (key == "--threads") o.hnsw.buildThreads = number();
         else if (key == "--base")    o.baseFile = value;
         else if (key == "--query")   o.queryFile = value;

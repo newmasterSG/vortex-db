@@ -38,6 +38,14 @@ namespace vortex::core::Distance {
             return total;
         }
 
+        std::uint32_t DotScalar(const std::uint8_t* a, const std::uint8_t* b, std::size_t n)
+        {
+            std::uint32_t total = 0;
+            for (std::size_t i = 0; i < n; ++i)
+                total += static_cast<std::uint32_t>(a[i]) * b[i];
+            return total;
+        }
+
 #ifdef VORTEX_X64
         const bool kHasAvx2 = CpuHasAvx2();
 
@@ -90,6 +98,33 @@ namespace vortex::core::Distance {
             }
             return total;
         }
+
+        VORTEX_TARGET_AVX2
+        std::uint32_t DotAvx2(const std::uint8_t* a, const std::uint8_t* b, std::size_t n)
+        {
+            // Main loop: 16 bytes per step
+            __m256i sum = _mm256_setzero_si256();
+            std::size_t i = 0;
+            for (; i + 16 <= n; i += 16) {
+                // Widen each byte to 16 bits, so the products fit
+                const __m256i x = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i)));
+                const __m256i y = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i)));
+                // madd: 16 products, neighbours added in pairs = 8 sums of 32 bits
+                sum = _mm256_add_epi32(sum, _mm256_madd_epi16(x, y));
+            }
+
+            // Add the 8 totals into one
+            std::uint32_t parts[8];
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(parts), sum);
+            std::uint32_t total = 0;
+            for (std::uint32_t p : parts)
+                total += p;
+
+            // Leftovers, when n isn't a multiple of 16
+            for (; i < n; ++i)
+                total += static_cast<std::uint32_t>(a[i]) * b[i];
+            return total;
+        }
 #endif
     }
 
@@ -127,6 +162,15 @@ namespace vortex::core::Distance {
     }
 
     float DotUnchecked(const float* a, const float* b, std::size_t n)
+    {
+#ifdef VORTEX_X64
+        if (kHasAvx2)
+            return DotAvx2(a, b, n);
+#endif
+        return DotScalar(a, b, n);
+    }
+
+    std::uint32_t DotUnchecked(const std::uint8_t* a, const std::uint8_t* b, std::size_t n)
     {
 #ifdef VORTEX_X64
         if (kHasAvx2)

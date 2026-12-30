@@ -535,6 +535,10 @@ TEST_F(DurableCollectionTest, MemoryEstimateGrowsWithDataAndMetadata) {
     EXPECT_GT(DurableCollection::EstimateSlotBytes(tagged, bf), DurableCollection::EstimateSlotBytes(plain, bf) + 1000);
     EXPECT_GT(DurableCollection::EstimateSlotBytes(plain, hnsw), DurableCollection::EstimateSlotBytes(plain, bf));
 
+    CollectionSchema sq8 = hnsw;
+    sq8.hnsw.sq8 = true;                                    // keeps a second, small copy
+    EXPECT_GT(DurableCollection::EstimateSlotBytes(plain, sq8), DurableCollection::EstimateSlotBytes(plain, hnsw));
+
     auto d = DurableCollection::Create(dir, bf, NoAuto());
     EXPECT_EQ(d.MemoryBytes(), 0u);
     d.AddVector(plain);
