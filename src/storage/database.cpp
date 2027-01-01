@@ -123,6 +123,11 @@ namespace vortex::storage {
                 options.defaults.hnsw.efConstruction = ParseAtLeast(value, 1, key, lineNo);
             else if (key == "hnsw_ef_search")
                 options.defaults.hnsw.efSearch = ParseAtLeast(value, 1, key, lineNo);
+            else if (key == "hnsw_sq8") {
+                if      (value == "on")  options.defaults.hnsw.sq8 = true;
+                else if (value == "off") options.defaults.hnsw.sq8 = false;
+                else ConfigError(lineNo, "hnsw_sq8 must be 'on' or 'off'");
+            }
             else
                 throw std::runtime_error("vortex.conf line " + std::to_string(lineNo) +
                                          ": unknown setting '" + std::string(key) + "'");
@@ -140,6 +145,7 @@ namespace vortex::storage {
         schema.hnsw.M             = spec.hnswM.value_or(defaults.hnsw.M);
         schema.hnsw.efConstruction = spec.hnswEfConstruction.value_or(defaults.hnsw.efConstruction);
         schema.hnsw.efSearch      = spec.hnswEfSearch.value_or(defaults.hnsw.efSearch);
+        schema.hnsw.sq8           = spec.hnswSq8.value_or(defaults.hnsw.sq8);
         return schema;
     }
 

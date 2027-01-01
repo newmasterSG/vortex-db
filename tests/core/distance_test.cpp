@@ -63,6 +63,11 @@ TEST(DotProductTest, DimensionMismatchThrows) {
     EXPECT_THROW(Distance::DotProduct(a, b), std::invalid_argument);
 }
 
+TEST(VectorTest, NormIsStoredOnConstruction) {
+    EXPECT_FLOAT_EQ(Vector(1, {3.0f, 4.0f}).m_norm, 5.0f);
+    EXPECT_FLOAT_EQ(Vector(2, {0.0f, 0.0f}).m_norm, 0.0f);
+}
+
 // ---------- Magnitude ----------
 
 TEST(MagnitudeTest, ThreeFourIsFive) {

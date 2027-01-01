@@ -350,6 +350,7 @@ TEST_F(DatabaseTest, ConfigFileSetsCollectionDefaultsAndMemoryLimit) {
         "hnsw_m = 8\n"
         "hnsw_ef_construction = 100\n"
         "hnsw_ef_search = 30\n"
+        "hnsw_sq8 = on\n"
         "max_collection_memory_mb = 64\n");
     auto db = Database::Open(dir);
     const auto& d = db.GetOptions().defaults;
@@ -358,16 +359,30 @@ TEST_F(DatabaseTest, ConfigFileSetsCollectionDefaultsAndMemoryLimit) {
     EXPECT_EQ(d.hnsw.M, 8u);
     EXPECT_EQ(d.hnsw.efConstruction, 100u);
     EXPECT_EQ(d.hnsw.efSearch, 30u);
+    EXPECT_TRUE(d.hnsw.sq8);
     EXPECT_EQ(db.GetOptions().durable.maxMemoryBytes, 64ull * 1024 * 1024);
 }
 
 TEST_F(DatabaseTest, BadDefaultsInConfigAreRejected) {
     for (const std::string text : std::vector<std::string>{
              "default_metric = manhattan\n", "default_index = ivf\n", "hnsw_m = 1\n",
-             "hnsw_ef_search = 0\n", "max_collection_memory_mb = 99999999999999999\n"}) {
+             "hnsw_ef_search = 0\n", "hnsw_sq8 = yes\n", "max_collection_memory_mb = 99999999999999999\n"}) {
         WriteConfig(text);
         EXPECT_THROW(Database::Open(dir), std::runtime_error) << text;
     }
+}
+
+TEST_F(DatabaseTest, Sq8SettingSurvivesReopen) {
+    {
+        auto db = Database::Open(dir, Options());
+        db.CreateCollection("fast", CollectionSpec{.dimension = 2, .hnswSq8 = true})->AddVector(Vector(1, {1.0f, 2.0f}));
+        db.CreateCollection("plain", CollectionSpec{.dimension = 2});
+        db.Close();
+    }
+    auto db = Database::Open(dir, Options());
+    EXPECT_TRUE(db.GetCollection("fast")->GetSchema().hnsw.sq8);
+    EXPECT_EQ(db.GetCollection("fast")->Search(Vector(0, {1.0f, 2.0f}), 1).at(0).id, 1u);
+    EXPECT_FALSE(db.GetCollection("plain")->GetSchema().hnsw.sq8);
 }
 
 TEST_F(DatabaseTest, SpecTakesUnsetFieldsFromDefaults) {

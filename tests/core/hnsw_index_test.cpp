@@ -4,6 +4,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 #include "vortex/core/collection.hpp"
@@ -152,6 +153,131 @@ TEST(HnswIndexSearchTest, SkipsZeroVectorsUnderCosine) {
 }
 
 // ---------- Metrics ----------
+
+// Clusters far apart, added one after another. If nodes only link to their closest
+// neighbors, all links stay inside a cluster and the other clusters get cut off.
+TEST(HnswIndexGraphTest, FindsEveryClusterWhenClustersAreFarApart) {
+    constexpr int kClusters = 20, kPerCluster = 100, kDimension = 8;
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<float> center(-100.0f, 100.0f);
+    std::normal_distribution<float> noise(0.0f, 0.5f);
+
+    Collection c({.name = "test", .dimension = kDimension});
+    std::vector<Vector> centers;
+    for (int cluster = 0; cluster < kClusters; ++cluster) {
+        std::vector<float> middle(kDimension);
+        for (float& x : middle) x = center(rng);
+        for (int i = 0; i < kPerCluster; ++i) {
+            std::vector<float> values = middle;
+            for (float& x : values) x += noise(rng);
+            c.AddVector(Vector(cluster * kPerCluster + i, values));
+        }
+        centers.emplace_back(0, middle);
+    }
+
+    HnswIndex index(MetricType::Euclidean, HnswConfig{.M = 8, .efConstruction = 100, .efSearch = 20});
+    index.Build(c);
+
+    int found = 0;
+    for (int cluster = 0; cluster < kClusters; ++cluster) {
+        const auto results = index.Search(c, centers[cluster], 1);
+        ASSERT_EQ(results.size(), 1u);
+        if (results[0].id / kPerCluster == static_cast<std::uint64_t>(cluster))
+            ++found;
+    }
+    EXPECT_EQ(found, kClusters);
+}
+
+// Several threads change the graph at once: it must be as good as a one-thread build.
+TEST(HnswIndexGraphTest, ParallelBuildFindsTheSameNeighborsAsExactSearch) {
+    for (const MetricType metric : {MetricType::Euclidean, MetricType::Cosine}) {
+        Collection c({.name = "test", .dimension = 16, .indexType = vortex::index::IndexType::BruteForce});
+        FillRandom(c, 4000, 16, 11);
+        HnswIndex index(metric, HnswConfig{.efSearch = 200, .buildThreads = 8});
+        index.Build(c);
+        const BruteForceIndex exact(metric);
+
+        std::mt19937 rng(12);
+        int hits = 0;
+        for (int i = 0; i < 50; ++i) {
+            const Vector query = RandomQuery(16, rng);
+            std::set<std::uint64_t> truth;
+            for (const auto& r : exact.Search(c, query, 10)) truth.insert(r.id);
+            for (const auto& r : index.Search(c, query, 10)) hits += static_cast<int>(truth.count(r.id));
+        }
+        EXPECT_GE(hits, 490);   // of 500
+    }
+}
+
+TEST(HnswIndexGraphTest, OneBuildThreadGivesTheSameGraphEveryTime) {
+    Collection c({.name = "test", .dimension = 8, .indexType = vortex::index::IndexType::BruteForce});
+    FillRandom(c, 2000, 8, 13);
+    std::ostringstream first, second;
+    for (std::ostringstream* out : {&first, &second}) {
+        HnswIndex index(MetricType::Euclidean, HnswConfig{.buildThreads = 1});
+        index.Build(c);
+        index.Save(*out);
+    }
+    EXPECT_EQ(first.str(), second.str());
+}
+
+// Searches reuse a per-thread visited list. Switching between indexes of different
+// sizes, or searching from several threads, must not change any result.
+TEST(HnswIndexGraphTest, ReusedVisitedListDoesNotChangeResults) {
+    Collection small({.name = "small", .dimension = 8});
+    Collection large({.name = "large", .dimension = 8});
+    FillRandom(small, 70, 8, 1);
+    FillRandom(large, 1500, 8, 2);
+    HnswIndex smallIndex(MetricType::Euclidean);
+    HnswIndex largeIndex(MetricType::Euclidean);
+    smallIndex.Build(small);
+    largeIndex.Build(large);
+
+    std::mt19937 rng(3);
+    std::vector<Vector> queries;
+    for (int i = 0; i < 50; ++i) queries.push_back(RandomQuery(8, rng));
+
+    auto ids = [](const std::vector<SearchResult>& results) {
+        std::vector<std::uint64_t> out;
+        for (const auto& r : results) out.push_back(r.id);
+        return out;
+    };
+    // Expected: every search on a new thread, so with a brand-new visited list.
+    std::vector<std::vector<std::uint64_t>> expectedSmall(queries.size()), expectedLarge(queries.size());
+    for (std::size_t i = 0; i < queries.size(); ++i) {
+        std::thread([&] { expectedSmall[i] = ids(smallIndex.Search(small, queries[i], 10)); }).join();
+        std::thread([&] { expectedLarge[i] = ids(largeIndex.Search(large, queries[i], 10)); }).join();
+    }
+
+    std::vector<int> wrong(4, 0);
+    std::vector<std::thread> threads;
+    for (std::size_t t = 0; t < wrong.size(); ++t)
+        threads.emplace_back([&, t] {
+            for (std::size_t i = 0; i < queries.size(); ++i) {
+                if (ids(largeIndex.Search(large, queries[i], 10)) != expectedLarge[i]) ++wrong[t];
+                if (ids(smallIndex.Search(small, queries[i], 10)) != expectedSmall[i]) ++wrong[t];
+            }
+        });
+    for (auto& t : threads) t.join();
+    EXPECT_EQ(wrong, std::vector<int>(4, 0));
+}
+
+// Ranking uses squared distances inside; users must still get the real one.
+TEST(HnswIndexMetricTest, EuclideanScoreIsNegativeDistanceInBothIndexes) {
+    Collection c({.name = "test", .dimension = 2});
+    c.AddVector(Vector(1, {3.0f, 4.0f}));
+    const Vector query(0, {0.0f, 0.0f});
+
+    HnswIndex hnsw {MetricType::Euclidean};
+    hnsw.Build(c);
+    const auto fromHnsw  = hnsw.Search(c, query, 1);
+    const auto fromBrute = BruteForceIndex(MetricType::Euclidean).Search(c, query, 1);
+
+    ASSERT_EQ(fromHnsw.size(), 1u);
+    ASSERT_EQ(fromBrute.size(), 1u);
+    EXPECT_FLOAT_EQ(fromHnsw[0].score, -5.0f);
+    EXPECT_FLOAT_EQ(fromBrute[0].score, -5.0f);
+}
 
 TEST(HnswIndexMetricTest, EuclideanReturnsNearestFirst) {
     Collection c(CollectionSchema{.dimension = 2});

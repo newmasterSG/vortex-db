@@ -33,15 +33,15 @@ protected:
     // because its index payload is empty, so the section is always 9 bytes.
     static constexpr std::uint8_t kBruteForce = 1;
 
-    // The format version this build writes and reads.
-    static constexpr std::uint32_t kVersion = 3;
+    // The format version this build writes. It also reads version 3.
+    static constexpr std::uint32_t kVersion = 4;
 
-    // Helper to hand-craft a version-3 file header (for corruption tests).
-    // Only the layout is fixed; `version` can be anything, to test rejection.
+    // Helper to hand-craft a file header (for corruption tests).
+    // `version` can be anything, to test rejection; from 4 on there is an sq8 flag.
     void WriteHeader(const char (&magic)[5], std::uint32_t version,
                      std::uint32_t dimension, std::uint64_t count,
                      std::uint8_t metric = 0, std::uint8_t indexType = kBruteForce,
-                     std::uint64_t lastLsn = 0) {
+                     std::uint64_t lastLsn = 0, std::uint8_t sq8 = 0) {
         std::ofstream out(path, std::ios::binary);
         io::writeArray(out, magic, 4);
         io::writePod(out, version);
@@ -54,6 +54,8 @@ protected:
         io::writePod(out, std::uint64_t{16});     // hnsw.M
         io::writePod(out, std::uint64_t{200});    // hnsw.efConstruction
         io::writePod(out, std::uint64_t{50});     // hnsw.efSearch
+        if (version >= 4)
+            io::writePod(out, sq8);
         io::writePod(out, count);
     }
 
@@ -124,7 +126,7 @@ TEST_F(CollectionStorageTest, RoundTripPreservesSchema) {
         .dimension = 2,
         .metric = vortex::index::MetricType::DotProduct,
         .indexType = vortex::index::IndexType::BruteForce,   // not the default, so it must really be saved
-        .hnsw = {.M = 24, .efConstruction = 300, .efSearch = 80},
+        .hnsw = {.M = 24, .efConstruction = 300, .efSearch = 80, .sq8 = true},
     });
 
     CollectionStorage::Save(original, path.string());
@@ -138,6 +140,7 @@ TEST_F(CollectionStorageTest, RoundTripPreservesSchema) {
     EXPECT_EQ(s.hnsw.M, 24u);
     EXPECT_EQ(s.hnsw.efConstruction, 300u);
     EXPECT_EQ(s.hnsw.efSearch, 80u);
+    EXPECT_TRUE(s.hnsw.sq8);
 }
 
 TEST_F(CollectionStorageTest, RoundTripPreservesMetadata) {
@@ -238,11 +241,11 @@ TEST_F(CollectionStorageTest, FileSizeMatchesFormat) {
 
     // header: magic(4) + version(4) + lastLsn(8)
     //       + schema: name length(4) + name(0) + dimension(4) + metric(1) + index type(1)
-    //                 + 3 x hnsw(8)                                = 34
-    //       + count(8)                                             -> 58
+    //                 + 3 x hnsw(8) + sq8(1)                       = 35
+    //       + count(8)                                             -> 59
     // slot: deleted flag(1) + id(8) + 3 floats(12) + metadata count(4) = 25, two of them = 50
     // index section: type(1) + length(8) + empty payload                = 9
-    EXPECT_EQ(fs::file_size(path), 58u + 50u + 9u);
+    EXPECT_EQ(fs::file_size(path), 59u + 50u + 9u);
 }
 
 // ---------------------------------------------------------------------------
@@ -330,11 +333,27 @@ TEST_F(CollectionStorageTest, LoadThrowsOnUnsupportedVersion) {
 }
 
 TEST_F(CollectionStorageTest, LoadRejectsOlderVersions) {
-    for (std::uint32_t old = 1; old < kVersion; ++old) {
+    for (std::uint32_t old = 1; old < 3; ++old) {
         SCOPED_TRACE("version " + std::to_string(old));
         WriteHeader("VRTX", old, 2, 0);
         EXPECT_THROW(CollectionStorage::Load(path.string()), std::runtime_error);
     }
+}
+
+TEST_F(CollectionStorageTest, Version3StillLoads) {
+    WriteHeader("VRTX", 3, 1, 1);
+    AppendSlot(0, 7, 2.5f);
+    AppendIndexSection();
+    const Collection c = CollectionStorage::Load(path.string());
+    ASSERT_NE(c.GetVector(7), nullptr);
+    EXPECT_FLOAT_EQ(c.GetVector(7)->GetValue(0), 2.5f);
+    EXPECT_FALSE(c.GetSchema().hnsw.sq8);         // didn't exist yet: off
+}
+
+TEST_F(CollectionStorageTest, LoadThrowsOnInvalidSq8Flag) {
+    WriteHeader("VRTX", kVersion, 2, 0, /*metric*/ 0, kBruteForce, /*lastLsn*/ 0, /*sq8*/ 2);
+    AppendIndexSection();
+    EXPECT_THROW(CollectionStorage::Load(path.string()), std::runtime_error);
 }
 
 TEST_F(CollectionStorageTest, ValidHandWrittenHeaderLoads) {

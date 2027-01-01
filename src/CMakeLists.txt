@@ -1,5 +1,6 @@
 add_library(vortex_core
     core/collection.cpp
+    core/cpu_features.cpp
     core/distance.cpp
     core/vector.cpp
     core/filter.cpp
@@ -9,6 +10,7 @@ add_library(vortex_core
     storage/vector_serializer.cpp
     core/index/hnsw_node.cpp
     core/index/hnsw_index.cpp
+    core/index/sq8_codes.cpp
     storage/file_sync.cpp
     storage/wal.cpp
     storage/crc32.cpp
@@ -19,6 +21,10 @@ add_library(vortex_core
 )
 
 add_library(vortex::core ALIAS vortex_core)
+
+# HNSW builds with several threads; on Linux that needs the pthread library.
+find_package(Threads REQUIRED)
+target_link_libraries(vortex_core PUBLIC Threads::Threads)
 
 target_include_directories(vortex_core
     PUBLIC

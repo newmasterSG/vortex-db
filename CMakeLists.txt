@@ -22,6 +22,7 @@ endif()
 
 add_subdirectory(src)   # library: vortex_core
 add_subdirectory(app)   # executable: vortexdb
+add_subdirectory(bench)
 
 if(VORTEX_BUILD_TESTS)
     enable_testing()

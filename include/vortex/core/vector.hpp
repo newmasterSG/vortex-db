@@ -18,6 +18,9 @@ namespace vortex::core {
         std::uint64_t      m_Id {};
         std::vector<float> m_values {};
         std::uint32_t      m_dimension {};
+        // Length of m_values, computed once in the constructor so cosine search doesn't
+        // recompute it per comparison. Goes stale if m_values is edited in place.
+        float              m_norm {};
         Metadata           m_metadata {};
 
         Vector(std::uint64_t id, std::vector<float> values, Metadata metadata = {});

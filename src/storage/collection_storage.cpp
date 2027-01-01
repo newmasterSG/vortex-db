@@ -18,19 +18,21 @@ using core::Vector;
 using index::IndexType;
 using index::MetricType;
 
-// File layout (version number, still 3):
-//   [char[4] "VRTX"][uint32 version = 3]
+// File layout (version 4):
+//   [char[4] "VRTX"][uint32 version = 4]
 //   [uint64 lastLsn]   last WAL record contained in this snapshot (0 = none)
 //   schema: [string name][uint32 dimension][uint8 metric][uint8 index type]
 //           [uint64 hnsw.M][uint64 hnsw.efConstruction][uint64 hnsw.efSearch]
+//           [uint8 hnsw.sq8 (0/1)]   new in version 4
 //   [uint64 slot count]
 //   per slot: [uint8 deleted (0/1)][vector, see VectorSerializer]
 //             deleted slots are written too, so slot numbers match the saved index
 //   index section: [uint8 index type][uint64 payload length][payload, see Index::Save]
 //   nothing after the index section
-// Older versions are rejected: there is no saved data worth migrating yet.
+// Version 3 is still read: the same, without hnsw.sq8 (= off). Older ones are rejected.
 namespace {
-    constexpr std::uint32_t kFormatVersion  = 3;
+    constexpr std::uint32_t kFormatVersion  = 4;   // written
+    constexpr std::uint32_t kOldestReadable = 3;
     constexpr std::uint32_t kMaxNameBytes   = 1024;
     constexpr std::uint64_t kMaxVectorCount = 10'000'000;
 
@@ -43,9 +45,10 @@ namespace {
         io::writePod(out, static_cast<std::uint64_t>(schema.hnsw.M));
         io::writePod(out, static_cast<std::uint64_t>(schema.hnsw.efConstruction));
         io::writePod(out, static_cast<std::uint64_t>(schema.hnsw.efSearch));
+        io::writePod(out, static_cast<std::uint8_t>(schema.hnsw.sq8));
     }
 
-    CollectionSchema ReadSchema(std::istream& in)
+    CollectionSchema ReadSchema(std::istream& in, std::uint32_t version)
     {
         CollectionSchema schema;
         schema.name      = io::readString(in, kMaxNameBytes);
@@ -78,6 +81,12 @@ namespace {
         schema.hnsw.M              = static_cast<std::size_t>(io::readPod<std::uint64_t>(in));
         schema.hnsw.efConstruction = static_cast<std::size_t>(io::readPod<std::uint64_t>(in));
         schema.hnsw.efSearch       = static_cast<std::size_t>(io::readPod<std::uint64_t>(in));
+        if (version >= 4) {
+            const auto sq8 = io::readPod<std::uint8_t>(in);
+            if (sq8 > 1)
+                throw std::runtime_error("CollectionStorage: invalid sq8 flag");
+            schema.hnsw.sq8 = sq8 == 1;
+        }
         return schema;
     }
 }
@@ -160,12 +169,12 @@ Snapshot CollectionStorage::LoadSnapshot(
         throw std::runtime_error("Not a VortexDB file");
 
     const auto version = io::readPod<std::uint32_t>(file);
-    if (version != kFormatVersion)
+    if (version < kOldestReadable || version > kFormatVersion)
         throw std::runtime_error("Unsupported file version");
 
     const auto lastLsn = io::readPod<std::uint64_t>(file);
 
-    CollectionSchema schema = ReadSchema(file);
+    CollectionSchema schema = ReadSchema(file, version);
     const std::uint32_t dimension = schema.dimension;
 
     const auto count = io::readPod<std::uint64_t>(file);
